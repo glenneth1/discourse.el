@@ -5,3 +5,5 @@
 .cask/
 dist/
 dev/
+Eask
+.eask/
