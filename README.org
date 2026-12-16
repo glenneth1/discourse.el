@@ -1,0 +1,349 @@
+#+title: Discourse Hub
+#+author: Glenn Thompson
+#+options: toc:2 num:nil
+
+Browse and post to [[https://www.discourse.org/][Discourse]] forums from Emacs. Unlike the
+[[https://github.com/dickmao/nndiscourse][nndiscourse]] Gnus backend, this client gives you a sidebar, topic lists
+and discussion buffers without setting up Gnus or Ruby.
+
+Connect to multiple forums and press ~U~ in the sidebar to read their
+unread discussions in one list. Each topic opens under the account that
+received it, even when another forum uses the same topic number.
+
+* Try it without an account
+
+Public reading requires Emacs 27.1 or later. Emacs builds with libxml2
+render Discourse's HTML using ~shr~. Otherwise the reader displays HTML
+source. No external program is required for public browsing.
+
+#+begin_src sh
+git clone https://github.com/glenneth1/discourse.el.git ~/SourceCode/discourse.el
+emacs -Q -L ~/SourceCode/discourse.el -l discourse-hub
+#+end_src
+
+1. Run ~M-x discourse-hub-connect~ and enter ~https://meta.discourse.org~.
+2. Select Latest or a category in the sidebar and press ~RET~.
+3. Press ~RET~ on a discussion. Use ~n~ and ~p~ to move between posts.
+   More replies load as you reach the edge of the current group.
+4. Press ~q~ to return to the list, ~o~ to focus the sidebar, or ~s~ to search.
+
+The client loads lists and discussions asynchronously. Opening a topic
+does not mark the entire discussion as read. Replies, uploads and other
+account actions stay bound to the forum where you started them.
+
+* Install directly from GitHub
+
+With Emacs 29.1 or later and Git, add this to your Emacs configuration
+to try the development version before MELPA submission. The first run
+installs from ~main~. Later starts use your installed copy.
+
+#+begin_src emacs-lisp
+(require 'package-vc)
+(unless (package-installed-p 'discourse-hub)
+  (package-vc-install
+   '(discourse-hub :url "https://github.com/glenneth1/discourse.el.git"
+                   :branch "main")))
+(setq discourse-hub-default-url "https://meta.discourse.org")
+#+end_src
+
+Run ~M-x discourse-hub~ to browse anonymously. To update, run
+~M-x package-vc-upgrade RET discourse-hub RET~ and restart Emacs.
+Use either this installation or the local checkout below, not both.
+The earlier ~v0.2.0~ release predates Discourse Hub.
+
+* Install from your checkout
+
+The repository is still called ~discourse.el~. The package, main library
+and entry command are now ~discourse-hub~. The [[https://github.com/melpa/melpa/blob/master/recipes/discourse][MELPA package named discourse]]
+is [[https://github.com/lujun9972/discourse-api][a separate API library]], not this client.
+
+** Upgrading an existing checkout
+
+1. Keep your checkout path. Replace the package name in ~use-package~ or
+   ~require~ with ~discourse-hub~ and update any personal keybindings.
+2. Change the prefix of this client's commands, settings, modes and hooks
+   from ~discourse-~ to ~discourse-hub-~. The main command is now
+   ~M-x discourse-hub~. The old package name is not provided as an alias.
+3. Keep your existing draft directory and credential entries. The default
+   reading history file is still =~/.emacs.d/discourse-read-state.el=.
+   Restart Emacs to unload the previous implementation and its timers.
+
+** With use-package
+
+Set ~:ensure nil~ even if your configuration normally installs packages
+automatically. This example starts with public browsing. Only select
+~user-api-key~ for a forum after authorizing Emacs and saving the grant.
+
+#+begin_src emacs-lisp
+(use-package discourse-hub
+  :ensure nil
+  :load-path "~/SourceCode/discourse.el"
+  :commands (discourse-hub discourse-hub-connect discourse-hub-switch-site
+             discourse-hub-disconnect discourse-hub-browse-topic
+             discourse-hub-authorize discourse-hub-unread discourse-hub-compose-drafts)
+  :custom
+  (discourse-hub-default-url "https://meta.discourse.org")
+  (discourse-hub-api-auth-method 'anonymous)
+  (discourse-hub-site-configs
+   '(("https://meta.discourse.org" :auth-method anonymous)
+     ("https://forum.example.com" :auth-method user-api-key)))
+  (discourse-hub-read-tracking 'local)
+  (discourse-hub-ui-sidebar-width 35))
+#+end_src
+
+** Without use-package
+
+#+begin_src emacs-lisp
+(add-to-list 'load-path (expand-file-name "~/SourceCode/discourse.el"))
+(require 'discourse-hub)
+(setq discourse-hub-default-url "https://meta.discourse.org")
+#+end_src
+
+** Commands
+
+- ~M-x discourse-hub~ opens the current forum or connects to your default.
+- ~C-u M-x discourse-hub-connect~ prompts even when a default is configured.
+- ~M-x discourse-hub-switch-site~ switches between connected, saved and configured forums.
+- ~M-x discourse-hub-unread~ combines unread topics from signed-in forums.
+- ~M-x discourse-hub-browse-topic~ accepts a full topic URL, including a post number.
+- ~M-x discourse-hub-disconnect~ disconnects the forum associated with the buffer.
+
+Use base URLs including any port or installation path, for example
+~https://example.org/community~. Omit a trailing slash in site overrides.
+Quote each URL as a Lisp string. Set ~discourse-hub-saved-sites~ to a list of
+URLs for additional persistent completion candidates.
+
+* Reading across forums
+
+Use ~M-x discourse-hub~ to open the sidebar. Select a forum under
+*FORUMS* with ~RET~. The selected forum is marked with ~>~. A number is
+the last known count of unread topics from that forum's tracking report,
+not the number of individual posts. A question mark means the report
+has not arrived or is unavailable. ~public~ means anonymous browsing.
+~connect~ means the forum is saved but not connected. Opening the sidebar
+does not log you into every configured site.
+
+Select *All unread* or press ~U~. The client asks each signed-in forum
+for its first unread page in parallel. It orders the loaded topics by
+most recent activity. Public connections have no account unread feed.
+The per-forum *Unread* entry still shows just the selected forum.
+
+- ~RET~ :: Switch to the topic's forum and open near the first unread post.
+- ~q~ :: Return from the topic to the combined list, or leave the list.
+- ~N~ :: Append the next available page from each forum.
+- ~g~ :: Start over using the current connections, including newly connected forums.
+- ~o~ :: Focus the current forum's sidebar.
+
+A slow or unavailable forum gets its own status row. Other forums remain
+usable. Disconnecting an account removes its rows. The list reflects
+server unread state, so local reading alone does not remove a topic from
+the next server response. Enable server tracking to send reading progress.
+
+* Authentication
+
+*Migration from 0.2:* connections are anonymous by default. Select a
+method explicitly for each private forum. ~auto~ is now an alias for
+~api-key~; a failed key is never retried as a password. Existing
+unscoped reading positions are not attributed to a newly connected account.
+
+** Browser approval (recommended for individual users)
+
+You need the ~openssl~ executable and a browser. The forum must permit
+User API Keys for your account.
+
+1. Run ~M-x discourse-hub-authorize~ for read access, or ~C-u M-x discourse-hub-authorize~ for read/write access (posting, likes, bookmarks and server read tracking).
+2. Sign in on the forum in your browser and review the requested permissions. Paste the *encrypted response* from Discourse into Emacs, not your password.
+3. Optionally save the verified key through your configured ~auth-source~ backend. For future sessions configure ~:auth-method user-api-key~ for that URL. If the backend cannot save a new entry, the grant works in memory for this connection.
+
+This uses the [[https://meta.discourse.org/t/user-api-keys-specification/48536][Discourse User API Keys protocol]]
+over HTTPS. Sites can restrict which groups and scopes are allowed. Pairing
+uses a temporary private key, removed when pairing ends. Revoke a grant from
+your Discourse account preferences. Set ~discourse-hub-live-updates~ before
+pairing if you also want the ~message_bus~ scope.
+
+Credentials for user keys are looked up with the ~auth-source~ host
+~discourse:https://forum.example.com~ (including any base path). Managed
+keys and explicit session logins use the bare hostname. Use an encrypted
+backend such as =~/.authinfo.gpg=. Do not mix managed keys and passwords for
+the same hostname. The client verifies =/session/current.json= before
+enabling account features; granular keys must permit that request.
+
+** Administrator-issued API key
+
+If the site admin has provided you an API key, add to your ~.authinfo.gpg~:
+
+#+begin_example
+machine discourse.example.com login YOUR_USERNAME password YOUR_API_KEY
+#+end_example
+
+** Session (username/password)
+
+For sites permitting local password login, explicitly select ~session~:
+
+#+begin_example
+machine discourse.example.com login YOUR_USERNAME password YOUR_PASSWORD
+#+end_example
+
+Use browser approval for SSO or multi-factor login. Session mode uses
+Emacs' shared URL cookie store. ~M-x discourse-hub-disconnect~ disables the
+package connection, not the website login or a server-side API grant.
+Only one connection per forum base URL is active at a time. Switching to
+another forum leaves the original connection available; reconnecting to the
+same base URL invalidates the old connection.
+
+** Per-site configuration
+
+Keep anonymous access as the fallback and specify the method for each
+authenticated forum. Changing the default does not override a site entry.
+After browser approval, change that entry to ~user-api-key~ before
+reconnecting. Use HTTPS for authentication; local password and managed
+key tests can also use a loopback HTTP server.
+
+#+begin_src emacs-lisp
+(setq discourse-hub-site-configs
+      '(("https://forum.example.com" :auth-method session)
+        ("https://staff.example.com" :auth-method api-key)))
+#+end_src
+
+* Reading, drafts and updates
+
+#+begin_src emacs-lisp
+(setq discourse-hub-read-tracking 'local)   ; local, server, manual, or nil
+(setq discourse-hub-compose-draft-directory nil) ; opt in to plain-text local drafts
+(setq discourse-hub-auto-refresh-interval nil) ; e.g. 120 seconds
+(setq discourse-hub-live-updates nil)       ; opt-in MessageBus polling
+#+end_src
+
+~local~ records visible posts after consecutive samples, without uploading
+timings. ~server~ also sends measured durations for visible posts while
+signed in; use a grant permitting writes. ~manual~ saves a local marker with
+~m~; ~nil~ disables local tracking. Server-supplied reading positions are
+still used when available. The old topic page size setting was unused;
+pagination follows the forum's next-page links.
+
+Drafts remain in memory unless you configure a directory, for example
+~(expand-file-name "discourse-drafts" user-emacs-directory)~. This enables
+idle saves and recovery via Drafts or ~M-x discourse-hub-compose-drafts~.
+These files can include private messages. Sending or explicitly discarding
+a draft removes its saved copy. A timeout does not imply the server rejected
+the post: check the topic before resending.
+
+Reopen the sidebar after changing refresh settings. Periodic refresh updates
+visible lists and account counts (minimum 30 seconds). Optional MessageBus
+polling checks every 15 seconds and flags changed open topics with
+~[updated: g]~ instead of moving point. If MessageBus is unavailable, the
+client falls back to periodic refresh. Background requests pause when the
+forum is hidden or Emacs has been idle for five minutes. Tracking reports,
+MessageBus and some user views depend on server version and permissions.
+
+* Keybindings
+
+The sidebar offers Latest, Top, tags, search and categories. Signing in
+adds New, Unread, My Topics, My Replies, Messages, Bookmarks, Notifications
+and Drafts. Counts come from the forum's tracking reports, not the number
+of rows in the current page. In Notifications, use ~RET~ on the topic
+title to open the referenced post and ~g~ to refresh.
+
+** Sidebar (Categories)
+
+- ~RET~ :: Open item (category/nav)
+- ~U~ :: Open All unread across signed-in forums
+- ~n~ / ~p~ :: Next / previous item
+- ~TAB~ :: Next item
+- ~o~ :: Switch to content window
+- ~s~ :: Search
+- ~g~ :: Refresh
+- ~q~ :: Quit
+
+** Topic List
+
+- ~RET~ :: Open topic (show posts)
+- ~n~ :: Next topic
+- ~p~ :: Previous topic
+- ~N~ :: Next page
+- ~P~ :: Previous page
+- ~c~ :: Compose a new topic from a category
+- ~o~ :: Switch to sidebar
+- ~s~ :: Search
+- ~g~ :: Refresh
+- ~q~ :: Quit (back to sidebar)
+
+** Topic/Post View
+
+- ~n~ :: Next post
+- ~p~ :: Previous post
+- ~N~ :: First unread post
+- ~j~ :: Jump to post number
+- ~M-<~ / ~M->~ :: First / last post
+- ~m~ :: Save local reading position
+- ~r~ :: Reply to topic
+- ~R~ :: Reply to post at point
+- ~Q~ :: Quote selected text in reply
+- ~e~ :: Edit an editable post
+- ~l~ :: Toggle like
+- ~B~ :: Toggle post bookmark
+- ~w~ :: Set topic notification level
+- ~o~ :: Switch to sidebar
+- ~b~ :: Open the post in a browser
+- ~g~ :: Refresh around the post at point
+- ~SPC~ :: Scroll forward and load more posts at the end
+- ~DEL~ :: Scroll back
+- ~q~ :: Quit
+
+** Compose
+
+- ~C-c C-c~ :: Send
+- ~C-c C-k~ :: Cancel
+- ~C-c C-p~ :: Local preview (~cmark~ if installed, otherwise source)
+- ~C-c C-i~ :: Upload an attachment immediately
+- ~C-c C-s~ :: Save a local draft when configured
+
+Use the ~Tags:~ header for comma-separated topic tags. Local Markdown
+preview does not reproduce Discourse plugins, quotes or oneboxes. Server
+validation errors leave the draft editable; queued posts are reported as
+awaiting approval.
+
+If ~markdown-mode~ is available, the composer can use it. Set
+~discourse-hub-compose-use-markdown-mode~ to ~nil~ to use the built-in text
+mode instead. Use ~completion-at-point~ after an @mention prefix. Uploads
+happen before you send the post, so discarding a draft does not undo an
+upload.
+
+* Testing
+
+Run the offline regression suite from the project root:
+
+#+begin_src sh
+emacs -Q --batch -L . -l test/discourse-hub-test.el -f ert-run-tests-batch-and-exit
+#+end_src
+
+** Check a local installation
+
+1. Restart Emacs after updating the checkout. Run ~M-x locate-library~
+   and enter ~discourse-hub~. Check that the path points to your checkout,
+   not to an installed package with the same name.
+2. Use ~C-u M-x discourse-hub-connect~ to open ~https://meta.discourse.org~
+   anonymously. Open a discussion with more than 20 replies. Move past the
+   first group with ~n~ and back with ~p~. Confirm that the post numbers
+   continue in order even if some numbers are missing.
+3. With local reading enabled, pause on a post, leave the topic and reopen
+   it. Check the reading position. Use ~b~ to compare the post in a browser.
+
+** Before a release
+
+Use a disposable forum and two test accounts for authenticated tests.
+Do not use a public community for write tests.
+
+- [ ] Verify both read-only and write-enabled grants, including reconnect.
+- [ ] Compare private categories, unread counts and messages with the browser.
+- [ ] Sign in to two test forums. Press ~U~, open one topic on each and
+  check the forum and username in the header. Return with ~q~, load more
+  with ~N~, then disconnect one forum and check that its rows disappear.
+- [ ] Check that a draft started on one forum stays there when switching sites.
+- [ ] Test moderation, validation errors, attachments, edits and bookmarks.
+- [ ] Check server read synchronization without marking unseen posts as read.
+- [ ] Use a second browser to verify MessageBus updates and disconnect behavior.
+
+* License
+
+GPLv3. See [[file:LICENSE][LICENSE]].

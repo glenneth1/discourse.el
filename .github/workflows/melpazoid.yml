@@ -22,6 +22,9 @@ jobs:
         with:
           version: ${{ matrix.emacs_version }}
 
+      - name: Run offline Discourse Hub regression tests
+        run: emacs -Q --batch -L . -l test/discourse-hub-test.el -f ert-run-tests-batch-and-exit
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -30,9 +33,7 @@ jobs:
       - name: Run melpazoid
         env:
           LOCAL_REPO: ${{ github.workspace }}
-          # RECIPE is the package recipe as it will appear on MELPA.
-          RECIPE: (discourse :fetcher github :repo "glenneth1/discourse.el")
-          # Set EXIST_OK to true once the package is published on MELPA.
+          RECIPE: (discourse-hub :fetcher github :repo "glenneth1/discourse.el")
           EXIST_OK: 'false'
         run: |
           python -m pip install --upgrade pip
