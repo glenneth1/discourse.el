@@ -28,6 +28,10 @@
 (require 'ert)
 (require 'discourse-hub)
 
+;; Emacs 27 starts batch mode with only ten columns, too few for a sidebar.
+(when (and noninteractive (< (window-total-width (frame-root-window)) 80))
+  (set-frame-size (selected-frame) 100 32))
+
 (defmacro discourse-hub-test-with-site (&rest body)
   "Run BODY without allowing network access or changes to user files."
   (declare (indent 0))

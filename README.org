@@ -10,6 +10,11 @@ Connect to multiple forums and press ~U~ in the sidebar to read their
 unread discussions in one list. Each topic opens under the account that
 received it, even when another forum uses the same topic number.
 
+*Version 0.3.0* is the first release under the Discourse Hub name.
+You can try it before MELPA submission. Public browsing is the default.
+Authenticated posting, server read tracking and live updates still need
+testing on a dedicated forum.
+
 * Try it without an account
 
 Public reading requires Emacs 27.1 or later. Emacs builds with libxml2
@@ -17,7 +22,7 @@ render Discourse's HTML using ~shr~. Otherwise the reader displays HTML
 source. No external program is required for public browsing.
 
 #+begin_src sh
-git clone https://github.com/glenneth1/discourse.el.git ~/SourceCode/discourse.el
+git clone --branch v0.3.0 https://github.com/glenneth1/discourse.el.git ~/SourceCode/discourse.el
 emacs -Q -L ~/SourceCode/discourse.el -l discourse-hub
 #+end_src
 
@@ -34,20 +39,21 @@ account actions stay bound to the forum where you started them.
 * Install directly from GitHub
 
 With Emacs 29.1 or later and Git, add this to your Emacs configuration
-to try the development version before MELPA submission. The first run
-installs from ~main~. Later starts use your installed copy.
+to install the tagged release. Later starts use your installed copy.
 
 #+begin_src emacs-lisp
 (require 'package-vc)
 (unless (package-installed-p 'discourse-hub)
   (package-vc-install
-   '(discourse-hub :url "https://github.com/glenneth1/discourse.el.git"
-                   :branch "main")))
+   '(discourse-hub :url "https://github.com/glenneth1/discourse.el.git")
+   "v0.3.0"))
 (setq discourse-hub-default-url "https://meta.discourse.org")
 #+end_src
 
-Run ~M-x discourse-hub~ to browse anonymously. To update, run
-~M-x package-vc-upgrade RET discourse-hub RET~ and restart Emacs.
+Run ~M-x discourse-hub~ to browse anonymously. To follow development
+instead, omit the ~"v0.3.0"~ argument on first installation. For a checkout
+on ~main~, use ~M-x package-vc-upgrade RET discourse-hub RET~ and restart
+Emacs. Changing the snippet does not replace an existing installation.
 Use either this installation or the local checkout below, not both.
 The earlier ~v0.2.0~ release predates Discourse Hub.
 
