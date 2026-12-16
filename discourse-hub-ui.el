@@ -398,21 +398,10 @@ Use the greater of the server position and this account's local marker."
     (discourse-hub-state-position site id server-read)))
 
 (defun discourse-hub-ui-internal-topic-unread-count (topic)
-  "Return the number of unread/new posts in TOPIC.
-Uses server-side tracking fields when present and falls back to the read marker
-returned by `discourse-hub-ui-internal-topic-read-post'."
-  (let* ((highest-post (or (alist-get 'highest_post_number topic) 0))
-         (unseen (eq (alist-get 'unseen topic) t))
-         (unread-posts (or (alist-get 'unread_posts topic)
-                           (alist-get 'new_posts topic)))
-         (read-post (discourse-hub-ui-internal-topic-read-post topic)))
-    (cond
-     ((and (> read-post 0) (>= read-post highest-post) (> highest-post 0)) 0)
-     (unseen 1)
-     (unread-posts unread-posts)
-     ((and (> read-post 0) (> highest-post read-post))
-      (- highest-post read-post))
-     (t 0))))
+  "Return the unread count to display for TOPIC in this forum."
+  (or (discourse-hub-state-unread-count
+       (or discourse-hub-buffer-site discourse-hub-internal-current-site) topic)
+      0))
 
 (defun discourse-hub-ui-internal-rerender-sidebar ()
   "Render cached categories with fresh tracking data, preserving point."
@@ -468,6 +457,13 @@ returned by `discourse-hub-ui-internal-topic-read-post'."
       (discourse-hub-ui-internal-ensure-sidebar))
     (when-let* ((win (get-buffer-window buf)))
       (select-window win))))
+
+(defun discourse-hub-ui-show-forum (site)
+  "Show SITE's sidebar and replace the content pane with its latest topics."
+  (discourse-hub-ui-show-categories site)
+  (save-selected-window
+    (with-current-buffer (discourse-hub-site-sidebar site)
+      (discourse-hub-ui-show-latest-topics))))
 
 (defun discourse-hub-ui-refresh-categories ()
   "Fetch categories and account tracking independently."
@@ -627,7 +623,8 @@ returned by `discourse-hub-ui-internal-topic-read-post'."
                           (alist-get 'created_at topic) ""))
          ;; Server reports new/unseen; read marker reflects website read state
          (unread-count (discourse-hub-ui-internal-topic-unread-count topic))
-         (is-new (and (> unread-count 0) (eq (alist-get 'unseen topic) t)))
+         (is-new (and (> unread-count 0) (eq (alist-get 'unseen topic) t)
+                      (zerop (discourse-hub-ui-internal-topic-read-post topic))))
          (is-unread (> unread-count 0))
          (title-display (cond
                          (is-new
@@ -679,6 +676,7 @@ returned by `discourse-hub-ui-internal-topic-read-post'."
 
 (defvar-local discourse-hub-ui-internal-pages nil)
 (defvar-local discourse-hub-ui-internal-next-url nil)
+(defvar-local discourse-hub-ui-internal-list-path nil)
 
 (defun discourse-hub-ui-internal-open-list (label path &optional category-id page)
   "Open LABEL at PATH for CATEGORY-ID, starting on PAGE."
@@ -687,6 +685,7 @@ returned by `discourse-hub-ui-internal-topic-read-post'."
     (with-current-buffer buf
       (discourse-hub-ui-topics-mode)
       (setq discourse-hub-buffer-site site
+            discourse-hub-ui-internal-list-path path
             discourse-hub-ui-internal-topics-category-id category-id
             discourse-hub-ui-internal-topics-category-name label
             discourse-hub-ui-internal-pages (list path))
@@ -723,6 +722,18 @@ returned by `discourse-hub-ui-internal-topic-read-post'."
       (post_number . ,(alist-get 'post_number item))
       (created_at . ,(alist-get 'created_at item)))))
 
+(defun discourse-hub-ui-internal-list-topics ()
+  "Apply local progress to the current page without changing cached rows."
+  (pcase discourse-hub-ui-internal-list-path
+    ("/unread.json"
+     (seq-remove (lambda (topic)
+                   (eq 0 (discourse-hub-state-unread-count discourse-hub-buffer-site topic)))
+                 discourse-hub-ui-internal-topics-data))
+    ("/new.json"
+     (seq-remove (lambda (topic) (> (discourse-hub-ui-internal-topic-read-post topic) 0))
+                 discourse-hub-ui-internal-topics-data))
+    (_ discourse-hub-ui-internal-topics-data)))
+
 (defun discourse-hub-ui-internal-render-list ()
   "Reformat cached rows without changing the current topic."
   (setq tabulated-list-entries
@@ -731,8 +742,14 @@ returned by `discourse-hub-ui-internal-topic-read-post'."
                     (when (alist-get 'target topic)
                       (setcar row (cons (car row) (alist-get 'post_number topic))))
                     row))
-                (discourse-hub-ui-internal-sort-topics discourse-hub-ui-internal-topics-data)))
-  (tabulated-list-print t))
+                (discourse-hub-ui-internal-sort-topics (discourse-hub-ui-internal-list-topics))))
+  (tabulated-list-print t)
+  (when (and (null tabulated-list-entries)
+             (equal discourse-hub-ui-internal-list-path "/unread.json"))
+    (let ((inhibit-read-only t))
+      (insert (if discourse-hub-ui-internal-next-url
+                  "No unread topics on this page. Press N for more."
+                "No unread topics.")))))
 
 (defun discourse-hub-ui-internal-fetch-page (path page)
   "Display PAGE from PATH only after a successful response."
@@ -813,7 +830,9 @@ returned by `discourse-hub-ui-internal-topic-read-post'."
           (discourse-hub-ui-show-topic (car topic-id) (cdr topic-id))
         (let ((row (seq-find (lambda (topic) (equal (alist-get 'id topic) topic-id))
                              discourse-hub-ui-internal-topics-data)))
-          (discourse-hub-ui-show-topic topic-id (discourse-hub-ui-internal-topic-read-post row)))))))
+          (discourse-hub-ui-show-topic
+           topic-id (+ (discourse-hub-ui-internal-topic-read-post row)
+                       (if (equal discourse-hub-ui-internal-list-path "/unread.json") 1 0))))))))
 
 (defun discourse-hub-ui-latest-topics ()
   "Show latest topics across all categories."
@@ -861,13 +880,14 @@ returned by `discourse-hub-ui-internal-topic-read-post'."
         (maphash
          (lambda (id topic)
            (let ((date (or (alist-get 'last_posted_at topic) (alist-get 'created_at topic) ""))
-                 (count (or (alist-get 'unread_posts topic) (alist-get 'new_posts topic))))
-             (push (list (cons url id)
-                         (vector forum (if count (number-to-string count) "")
-                                 (propertize (discourse-hub-ui-internal-format-time-elapsed date)
-                                             'sort-key date)
-                                 (or (alist-get 'title topic) (format "Topic %d" id))))
-                   entries)))
+                 (count (discourse-hub-state-unread-count site topic)))
+             (unless (eq 0 count)
+               (push (list (cons url id)
+                           (vector forum (if count (number-to-string count) "")
+                                   (propertize (discourse-hub-ui-internal-format-time-elapsed date)
+                                               'sort-key date)
+                                   (or (alist-get 'title topic) (format "Topic %d" id))))
+                     entries))))
          (discourse-hub-feed-topics feed))))
     (setq mode-line-process (format " [%d topics%s]" (length entries) (if more ", N: more" ""))
           tabulated-list-entries
@@ -879,8 +899,29 @@ returned by `discourse-hub-ui-internal-topic-read-post'."
     (tabulated-list-print t)
     (unless tabulated-list-entries
       (let ((inhibit-read-only t))
-        (insert (if discourse-hub-ui-internal-feeds "No unread topics."
-                  "No signed-in forums. Connect to a forum and press g."))))))
+        (insert (cond (more "No unread topics on these pages. Press N for more.")
+                      (discourse-hub-ui-internal-feeds "No unread topics.")
+                      (t "No signed-in forums. Connect to a forum and press g.")))))))
+
+(defun discourse-hub-ui-internal-progress (site id)
+  "Update cached lists and counts after progress on SITE's topic ID."
+  (discourse-hub-ui-internal-refresh-sidebars)
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (cond
+       ((and (eq discourse-hub-buffer-site site)
+             (derived-mode-p 'discourse-hub-ui-topics-mode)
+             (seq-some (lambda (topic) (equal id (alist-get 'id topic)))
+                       discourse-hub-ui-internal-topics-data))
+        (discourse-hub-ui-internal-render-list))
+       ((and (derived-mode-p 'discourse-hub-ui-unread-mode)
+             (seq-some (lambda (feed)
+                         (and (eq site (discourse-hub-feed-site feed))
+                              (gethash id (discourse-hub-feed-topics feed))))
+                       discourse-hub-ui-internal-feeds))
+        (discourse-hub-ui-internal-render-unread))))))
+
+(add-hook 'discourse-hub-state-progress-hook #'discourse-hub-ui-internal-progress)
 
 (defun discourse-hub-ui-internal-fetch-unread (feed)
   "Fetch the next unread page of FEED independently of other forums."
@@ -1157,10 +1198,11 @@ returned by `discourse-hub-ui-internal-topic-read-post'."
   "Return to the originating list or sidebar."
   (interactive)
   (let ((origin discourse-hub-ui-internal-origin) (buf (current-buffer)))
+    (when discourse-hub-state-internal-last-sample
+      (discourse-hub-state-internal-sample buf))
     (when (buffer-live-p origin)
       (if (eq origin (discourse-hub-ui-internal-sidebar)) (discourse-hub-ui-focus-sidebar)
-        (switch-to-buffer origin)
-        (when (derived-mode-p 'discourse-hub-ui-topics-mode) (discourse-hub-ui-internal-render-list))))
+        (switch-to-buffer origin)))
     (kill-buffer buf)))
 
 (defun discourse-hub-ui-internal-render-topic (data)

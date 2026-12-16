@@ -10,8 +10,8 @@ Connect to multiple forums and press ~U~ in the sidebar to read their
 unread discussions in one list. Each topic opens under the account that
 received it, even when another forum uses the same topic number.
 
-*Version 0.3.0* is the first release under the Discourse Hub name.
-You can try it before MELPA submission. Public browsing is the default.
+*Version 0.3.1* fixes forum switching and updates unread lists and sidebar
+counts as you read. Public browsing is still the default.
 Authenticated posting, server read tracking and live updates still need
 testing on a dedicated forum.
 
@@ -22,7 +22,7 @@ render Discourse's HTML using ~shr~. Otherwise the reader displays HTML
 source. No external program is required for public browsing.
 
 #+begin_src sh
-git clone --branch v0.3.0 https://github.com/glenneth1/discourse.el.git ~/SourceCode/discourse.el
+git clone --branch v0.3.1 https://github.com/glenneth1/discourse.el.git ~/SourceCode/discourse.el
 emacs -Q -L ~/SourceCode/discourse.el -l discourse-hub
 #+end_src
 
@@ -46,12 +46,12 @@ to install the tagged release. Later starts use your installed copy.
 (unless (package-installed-p 'discourse-hub)
   (package-vc-install
    '(discourse-hub :url "https://github.com/glenneth1/discourse.el.git")
-   "v0.3.0"))
+   "v0.3.1"))
 (setq discourse-hub-default-url "https://meta.discourse.org")
 #+end_src
 
 Run ~M-x discourse-hub~ to browse anonymously. To follow development
-instead, omit the ~"v0.3.0"~ argument on first installation. For a checkout
+instead, omit the ~"v0.3.1"~ argument on first installation. For a checkout
 on ~main~, use ~M-x package-vc-upgrade RET discourse-hub RET~ and restart
 Emacs. Changing the snippet does not replace an existing installation.
 Use either this installation or the local checkout below, not both.
@@ -122,8 +122,9 @@ URLs for additional persistent completion candidates.
 * Reading across forums
 
 Use ~M-x discourse-hub~ to open the sidebar. Select a forum under
-*FORUMS* with ~RET~. The selected forum is marked with ~>~. A number is
-the last known count of unread topics from that forum's tracking report,
+*FORUMS* with ~RET~ to show that forum's Latest topics in the main pane.
+The selected forum is marked with ~>~. A number is the count of unread
+topics from that forum's tracking report adjusted for local progress,
 not the number of individual posts. A question mark means the report
 has not arrived or is unavailable. ~public~ means anonymous browsing.
 ~connect~ means the forum is saved but not connected. Opening the sidebar
@@ -141,9 +142,17 @@ The per-forum *Unread* entry still shows just the selected forum.
 - ~o~ :: Focus the current forum's sidebar.
 
 A slow or unavailable forum gets its own status row. Other forums remain
-usable. Disconnecting an account removes its rows. The list reflects
-server unread state, so local reading alone does not remove a topic from
-the next server response. Enable server tracking to send reading progress.
+usable. Disconnecting an account removes its rows.
+
+Both unread lists open near the first unread post. Leave a post visible
+in the selected window for about two seconds, or press ~m~ on the post
+to save your local position. The remaining count drops as you read.
+When you reach the last post, the topic leaves both unread lists and
+the sidebar count updates. Press ~q~ to return to the list. Refreshing
+with ~g~ keeps local progress and shows new replies when available.
+Local tracking does not change unread counts on the website. To send
+reading activity to Discourse, set ~discourse-hub-read-tracking~ to
+~server~ with a write-enabled account.
 
 * Authentication
 

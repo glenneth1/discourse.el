@@ -40,6 +40,8 @@ never upload timings."
   :type 'file :group 'discourse-hub)
 
 (defvar discourse-hub-internal-read-state nil)
+(defvar discourse-hub-state-progress-hook nil
+  "Functions called with the site and topic ID when a local marker advances.")
 (defvar-local discourse-hub-state-internal-last-sample nil)
 (defvar-local discourse-hub-state-internal-timings nil)
 (defvar-local discourse-hub-state-internal-topic-time 0)
@@ -65,6 +67,23 @@ never upload timings."
                     (gethash (cons (discourse-hub-site-label site) id) (discourse-hub-state-internal-table)))))
     (max (or saved 0) (or server 0))))
 
+(defun discourse-hub-state-unread-count (site topic)
+  "Return remaining unread posts in TOPIC for SITE, or nil if unknown.
+Use the server count until local reading advances beyond its marker.
+Keep the original report intact so refreshing cannot undo local progress."
+  (let* ((server (alist-get 'last_read_post_number topic))
+         (read (discourse-hub-state-position site (alist-get 'id topic) server))
+         (highest (alist-get 'highest_post_number topic))
+         (count (or (alist-get 'unread_posts topic) (alist-get 'new_posts topic))))
+    (cond
+     ((and highest (> read 0) (>= read highest)) 0)
+     ((and (> read (or server 0)) highest)
+      (min (or count highest) (- highest read)))
+     ((and server count (> read server)) (max 0 (- count (- read server))))
+     ((and (zerop read) (eq (alist-get 'unseen topic) t)) 1)
+     (count)
+     ((and highest (> read 0)) (- highest read)))))
+
 (defun discourse-hub-state-record (number)
   "Advance the current account's local marker to NUMBER."
   (when (and discourse-hub-read-tracking number discourse-hub-state-internal-topic)
@@ -72,7 +91,9 @@ never upload timings."
            (table (discourse-hub-state-internal-table)))
       (when (> number (gethash key table 0))
         (puthash key number table)
-        (setq discourse-hub-state-internal-dirty t)))))
+        (setq discourse-hub-state-internal-dirty t)
+        (run-hook-with-args 'discourse-hub-state-progress-hook
+                            discourse-hub-buffer-site discourse-hub-state-internal-topic)))))
 
 (defun discourse-hub-state-flush ()
   "Persist local progress and send measured timings at most once."
@@ -156,12 +177,14 @@ never upload timings."
   (add-hook 'kill-buffer-hook #'discourse-hub-state-stop nil t)
   (add-hook 'change-major-mode-hook #'discourse-hub-state-stop nil t))
 
-(defun discourse-hub-state-internal-kind (item)
-  "Classify one Discourse tracking ITEM."
-  (let ((last (alist-get 'last_read_post_number item))
+(defun discourse-hub-state-internal-kind (site item)
+  "Classify a tracking ITEM using SITE's server and local positions."
+  (let ((last (discourse-hub-state-position
+               site (or (alist-get 'topic_id item) (alist-get 'id item))
+               (alist-get 'last_read_post_number item)))
         (level (or (alist-get 'notification_level item) 1)))
-    (cond ((and last (>= level 2) (< last (or (alist-get 'highest_post_number item) 0))) 'unread)
-          ((and (not last) (> level 0)
+    (cond ((and (> last 0) (>= level 2) (< last (or (alist-get 'highest_post_number item) 0))) 'unread)
+          ((and (zerop last) (> level 0)
                 (eq t (alist-get 'created_in_new_period item))) 'new))))
 
 (defun discourse-hub-state-counts (site)
@@ -170,12 +193,13 @@ never upload timings."
     (seq-doseq (item (discourse-hub-site-tracking site))
       (let* ((id (alist-get 'category_id item))
              (entry (or (gethash id cats) (cons 0 0))))
-        (pcase (discourse-hub-state-internal-kind item)
+        (pcase (discourse-hub-state-internal-kind site item)
           ('new (cl-incf new) (cl-incf (cdr entry)))
           ('unread (cl-incf unread) (cl-incf (car entry))))
         (puthash id entry cats)))
     (list :new new :unread unread :categories cats
-          :messages (seq-count #'discourse-hub-state-internal-kind (discourse-hub-site-pm-tracking site)))))
+          :messages (seq-count (lambda (item) (discourse-hub-state-internal-kind site item))
+                               (discourse-hub-site-pm-tracking site)))))
 
 (defun discourse-hub-state-refresh (callback)
   "Refresh tracking data for this account, calling CALLBACK on arrival."

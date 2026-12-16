@@ -4,7 +4,7 @@
 
 ;; Author: Glenn Thompson <glennt40@gmail.com>
 ;; Maintainer: Glenn Thompson <glennt40@gmail.com>
-;; Version: 0.3.0
+;; Version: 0.3.1
 ;; Keywords: comm, forum
 ;; URL: https://github.com/glenneth1/discourse.el
 ;; Package-Requires: ((emacs "27.1"))
@@ -132,7 +132,7 @@ Example:
      base 'user-api-key key
      (lambda (site)
        (cl-pushnew base discourse-hub-saved-sites :test #'equal)
-       (discourse-hub-ui-show-categories site)
+       (discourse-hub-ui-show-forum site)
        (when save (discourse-hub-auth-save site))))))
 
 ;;;###autoload
@@ -150,12 +150,12 @@ With a prefix argument, prompt instead of using `discourse-hub-default-url'."
    url (discourse-hub-internal-site-auth-method url) nil
    (lambda (site)
      (cl-pushnew url discourse-hub-saved-sites :test #'equal)
-     (discourse-hub-ui-show-categories site))))
+     (discourse-hub-ui-show-forum site))))
 
 ;;;###autoload
 (defun discourse-hub ()
   "Open Discourse Hub.
-If already connected, show categories for current site.
+If already connected, show categories and latest topics for the current site.
 If `discourse-hub-default-url' is set, connect to it.
 Otherwise prompt for a URL."
   (interactive)
@@ -187,7 +187,7 @@ Otherwise prompt for a URL."
         (progn
           (cl-incf discourse-hub-api-internal-connect-generation)
           (setq discourse-hub-internal-current-site existing)
-          (discourse-hub-ui-show-categories existing))
+          (discourse-hub-ui-show-forum existing))
       (discourse-hub-connect url))))
 
 ;;;###autoload
