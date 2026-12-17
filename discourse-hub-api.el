@@ -273,14 +273,17 @@ buffer.  Writes are never retried.  CONTENT-TYPE indicates pre-encoded DATA."
                        (when (buffer-live-p response) (kill-buffer response)))
                      (finish '((error . "Request timed out; check before resending"))))))))))))
 
-(defun discourse-hub-api-fetch (path callback &optional channel site)
-  "GET PATH, passing only successes to CALLBACK on CHANNEL for SITE."
+(defun discourse-hub-api-fetch (path callback &optional channel site on-error)
+  "GET PATH, passing successes to CALLBACK on CHANNEL for SITE.
+If provided, call ON-ERROR with a failure message instead of echoing it."
   (discourse-hub-api-async
    "GET" path nil
    (lambda (result)
      (if (discourse-hub-api-success-p result)
          (funcall callback result)
-       (message "Discourse Hub: %s" (discourse-hub-api-error-message result))))
+       (let ((reason (discourse-hub-api-error-message result)))
+         (if on-error (funcall on-error reason)
+           (message "Discourse Hub: %s" reason)))))
    channel site))
 
 (defun discourse-hub-api-internal-request (method url-path &optional data site timeout)
@@ -477,12 +480,16 @@ Returns an alist with `topic_list' containing `topics' vector."
                 "/latest.json")))
     (discourse-hub-api-internal-get path site)))
 
+(defun discourse-hub-api-category-path (slug category-id)
+  "Return the latest topics path for CATEGORY-ID using its full SLUG.
+For subcategories SLUG includes the parent, as in \"general/site-feedback\"."
+  (format "/c/%s/%d/l/latest.json" slug category-id))
+
 (defun discourse-hub-api-get-category-topics (slug category-id &optional page site)
-  "Fetch topics for category SLUG with CATEGORY-ID, optionally at PAGE, from SITE."
-  (let ((path (if (and page (> page 0))
-                  (format "/c/%s/%d/l/latest.json?page=%d" slug category-id page)
-                (format "/c/%s/%d/l/latest.json" slug category-id))))
-    (discourse-hub-api-internal-get path site)))
+  "Fetch topics for full SLUG and CATEGORY-ID, optionally at PAGE, from SITE."
+  (let ((path (discourse-hub-api-category-path slug category-id)))
+    (discourse-hub-api-internal-get
+     (if (and page (> page 0)) (format "%s?page=%d" path page) path) site)))
 
 (defun discourse-hub-api-get-topic (topic-id &optional site)
   "Fetch a single topic by TOPIC-ID from SITE.

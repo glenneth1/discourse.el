@@ -31,8 +31,10 @@
 
 (require 'cl-lib)
 (require 'seq)
+(require 'sgml-mode)
 (require 'tabulated-list)
 (require 'shr)
+(require 'url-expand)
 (require 'discourse-hub-api)
 (require 'discourse-hub-state)
 
@@ -50,10 +52,14 @@
   :group 'discourse-hub
   :prefix "discourse-hub-ui-")
 
-(defcustom discourse-hub-ui-render-html t
-  "If non-nil, render post HTML via `shr'.
-Otherwise display raw HTML."
-  :type 'boolean
+(defcustom discourse-hub-ui-render-html 'auto
+  "How to display HTML in posts and local Markdown previews.
+Use `auto' for `shr' with a plain-text fallback, `plain-text' to
+always use the fallback, or `raw' to inspect the original HTML.
+For compatibility, t means `auto' and nil means `raw'."
+  :type '(choice (const auto) (const plain-text) (const raw)
+                 (const :tag "Automatic (legacy)" t)
+                 (const :tag "Raw HTML (legacy)" nil))
   :group 'discourse-hub-ui)
 
 (defcustom discourse-hub-ui-sidebar-width 35
@@ -144,18 +150,153 @@ Written by John Wiegley (https://github.com/jwiegley/dot-emacs)."
            (t (format "%ds" (floor diff))))))
     (error "?")))
 
-;;; HTML rendering (ported from nndiscourse)
+;;; HTML rendering
 
-(defun discourse-hub-ui-internal-render-html (html)
-  "Render HTML string to plain text using `shr'."
-  (if (not discourse-hub-ui-render-html)
-      html
-    (with-temp-buffer
-      (insert html)
-      (let ((shr-width (min (- (window-width) 4) 80))
-            (shr-use-fonts nil))
-        (shr-render-region (point-min) (point-max)))
-      (buffer-string))))
+(defconst discourse-hub-ui-internal-extra-entities
+  '(("lsquo" . 8216) ("rsquo" . 8217) ("ldquo" . 8220) ("rdquo" . 8221)
+    ("ndash" . 8211) ("mdash" . 8212) ("hellip" . 8230) ("bull" . 8226)
+    ("rarr" . 8594) ("larr" . 8592) ("euro" . 8364) ("trade" . 8482)
+    ("times" . 215) ("le" . 8804) ("ge" . 8805) ("ne" . 8800))
+  "Common HTML characters missing from or different in `sgml-char-names'.")
+
+(defun discourse-hub-ui-internal-decode-entities (text)
+  "Decode numeric and common named HTML entities once in TEXT."
+  (replace-regexp-in-string
+   "&#?[[:alnum:]]+;"
+   (lambda (entity)
+     (let* ((name (substring entity 1 -1))
+            (code (cond
+                   ((string-match-p "\\`#[xX][[:xdigit:]]+\\'" name)
+                    (string-to-number (substring name 2) 16))
+                   ((string-match-p "\\`#[0-9]+\\'" name)
+                    (string-to-number (substring name 1)))
+                   (t (or (cdr (assoc name discourse-hub-ui-internal-extra-entities))
+                          (cl-position name sgml-char-names :test #'equal))))))
+       (if (and code (<= 1 code #x10ffff) (not (<= #xd800 code #xdfff)))
+           (char-to-string code)
+         entity)))
+   text t t))
+
+(defun discourse-hub-ui-internal-attribute (tag name)
+  "Read the value of attribute NAME in the HTML opening TAG."
+  (when (string-match (concat "[[:space:]]" name "[[:space:]]*=[[:space:]]*"
+                              "\\(?:\"\\([^\"]*\\)\"\\|'\\([^']*\\)'\\|\\([^ \t\r\n>]+\\)\\)")
+                      tag)
+    (discourse-hub-ui-internal-decode-entities
+     (or (match-string 1 tag) (match-string 2 tag) (match-string 3 tag)))))
+
+(defconst discourse-hub-ui-internal-tag-regexp
+  (rx "<" (or (seq "!" (= 2 "-"))
+              (seq (group (? "/") alpha (* (or alnum "-" ":")))
+                   (? space (* (or (not (any "<>\"'")) (seq "\"" (* (not (any "\""))) "\"")
+                                    (seq "'" (* (not (any "'"))) "'"))))
+                   (? "/") ">")))
+  "Match a tag in cooked HTML, allowing quoted attributes to contain `>'.")
+
+(defun discourse-hub-ui-internal-plain-text (html base)
+  "Convert cooked HTML to readable text, resolving links against BASE."
+  (with-temp-buffer
+    (let ((pos 0) (case-fold-search t) (depth 0) lists pre code link link-start space)
+      (cl-labels
+          ((line ()
+             (setq space nil)
+             (unless (bolp) (insert "\n")))
+           (paragraph ()
+             (line)
+             (unless (or (bobp) (eq (char-before (1- (point))) ?\n))
+               (insert "\n")))
+           (emit (text)
+             (unless (string-empty-p text)
+               (when (and (bolp) (> depth 0)) (insert (make-string depth ?>) " "))
+               (when (and space (not (bolp)) (not (eq (char-before) ?\s))) (insert " "))
+               (setq space nil)
+               (insert text)))
+           (content (text)
+             ;; Tokenize before decoding so escaped code never becomes markup.
+             (setq text (discourse-hub-ui-internal-decode-entities text))
+             (if (or pre code)
+                 (let ((lines (split-string text "\n" nil)))
+                   (emit (car lines))
+                   (dolist (part (cdr lines)) (insert "\n") (emit part)))
+               (setq text (replace-regexp-in-string "[ \t\r\n]+" " " text))
+               (when (string-prefix-p " " text) (setq space t))
+               (emit (string-trim text))
+               (when (string-suffix-p " " text) (setq space t)))))
+        (while (string-match discourse-hub-ui-internal-tag-regexp html pos)
+          (let ((tag (match-string 0 html))
+                (name (downcase (or (match-string 1 html) "comment")))
+                (start (match-beginning 0))
+                (end (match-end 0)))
+            (content (substring html pos start))
+            (setq pos end)
+            (pcase name
+              ((or "comment" "script" "style")
+               (let ((close (if (equal name "comment") (rx (= 2 "-") ">")
+                              (concat "</" name ">"))))
+                 (setq pos (if (string-match close html pos) (match-end 0) (length html)))))
+              ;; Keep the first paragraph of a list item beside its marker.
+              ("p" (unless (or pre (and lists (not (bolp)))) (paragraph)))
+              ("/p" (unless pre (if lists (line) (paragraph))))
+              ((or "div" "/div" "hr" "/h1" "/h2" "/h3" "/h4" "/h5" "/h6")
+               (unless pre (paragraph)))
+              ("br" (setq space nil) (insert "\n"))
+              ((or "tr" "/tr") (line))
+              ((or "/td" "/th") (setq space t))
+              ("blockquote" (paragraph) (cl-incf depth))
+              ("/blockquote" (paragraph) (setq depth (max 0 (1- depth))))
+              ("pre" (paragraph) (setq pre t))
+              ("/pre" (setq pre nil) (paragraph))
+              ((or "code" "/code")
+               (unless pre (emit "`") (setq code (equal name "code"))))
+              ((or "ol" "ul")
+               (if lists (line) (paragraph))
+               (push (and (equal name "ol")
+                          (string-to-number (or (discourse-hub-ui-internal-attribute tag "start") "1")))
+                     lists))
+              ((or "/ol" "/ul") (pop lists) (if lists (line) (paragraph)))
+              ("li"
+               (line)
+               (emit (concat (make-string (* 2 (max 0 (1- (length lists)))) ?\s)
+                             (if (car lists) (prog1 (format "%d. " (car lists)) (cl-incf (car lists)))
+                               "- "))))
+              ("/li" (line))
+              ("a"
+               (setq link (discourse-hub-ui-internal-attribute tag "href")
+                     link-start (point)))
+              ("/a"
+               (when (and link (not (string-empty-p link)))
+                 (let ((url (if base (or (ignore-errors (url-expand-file-name link base)) link) link)))
+                   (unless (equal url (string-trim (buffer-substring link-start (point))))
+                     (emit (if (= link-start (point)) url (format " (%s)" url))))))
+               (setq link nil))
+              ("img" (emit (or (discourse-hub-ui-internal-attribute tag "alt") ""))))))
+        (content (substring html pos))
+        (string-trim (buffer-string) "\n+" "\n+")))))
+
+(defun discourse-hub-ui-internal-try-shr (html base)
+  "Insert HTML with `shr' relative to BASE, returning nil on failure."
+  (when (and (fboundp 'libxml-parse-html-region)
+             (fboundp 'libxml-available-p) (libxml-available-p))
+    (condition-case nil
+        (when-let* ((dom (with-temp-buffer
+                           (insert html)
+                           (libxml-parse-html-region (point-min) (point-max)))))
+          (let ((shr-width (min (- (window-width) 4) 80))
+                (shr-use-fonts nil))
+            ;; Roll back partial output before falling back to plain text.
+            (atomic-change-group
+              (shr-insert-document (if base `(html nil (base ((href . ,base))) ,dom) dom)))
+            t))
+      (error nil))))
+
+(defun discourse-hub-ui-internal-insert-html (html site)
+  "Insert HTML from SITE using the selected rendering mode."
+  (let ((base (when site (concat (discourse-hub-site-url site) "/"))))
+    (if (memq discourse-hub-ui-render-html '(nil raw))
+        (insert html)
+      (unless (and (not (eq discourse-hub-ui-render-html 'plain-text))
+                   (discourse-hub-ui-internal-try-shr html base))
+        (insert (discourse-hub-ui-internal-plain-text html base))))))
 
 ;; ======================================================================
 ;;; Category List View (Sidebar-style)
@@ -173,6 +314,7 @@ Written by John Wiegley (https://github.com/jwiegley/dot-emacs)."
 (defvar discourse-hub-ui-categories-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "RET") #'discourse-hub-ui-activate-item)
+    (define-key map [mouse-2] #'discourse-hub-ui-activate-click)
     (define-key map (kbd "U") #'discourse-hub-ui-show-unread)
     (define-key map (kbd "g") #'discourse-hub-ui-refresh-categories)
     (define-key map (kbd "q") #'quit-window)
@@ -312,29 +454,21 @@ Ensure the sidebar of SITE is visible and show BUFFER alongside it."
                         'face '(:weight bold :inherit discourse-hub-ui-date-face))
             "\n\n")
     ;; Category list (with subcategory hierarchy)
-    (let* ((by-id (make-hash-table :test 'eql))
-           (children (make-hash-table :test 'eql))
-           (top-level nil))
-      ;; Index categories by ID and group children by parent
+    (let ((children (make-hash-table :test 'eql)))
       (dolist (cat categories)
-        (puthash (alist-get 'id cat) cat by-id)
-        (let ((parent (alist-get 'parent_category_id cat)))
-          (if parent
-              (push cat (gethash parent children))
-            (push cat top-level))))
-      ;; Sort and render top-level categories, then their subcategories
-      (setq top-level (sort top-level
-                            (lambda (a b)
-                              (string< (downcase (or (alist-get 'name a) ""))
-                                       (downcase (or (alist-get 'name b) ""))))))
-      (dolist (cat top-level)
-        (discourse-hub-ui-internal-insert-category-item cat)
-        (let ((subs (sort (gethash (alist-get 'id cat) children)
-                          (lambda (a b)
-                            (string< (downcase (or (alist-get 'name a) ""))
-                                     (downcase (or (alist-get 'name b) "")))))))
-          (dolist (sub subs)
-            (discourse-hub-ui-internal-insert-category-item sub t)))))
+        (push cat (gethash (alist-get 'parent_category_id cat) children)))
+      ;; Discourse redirects a leaf-only slug to its full ancestor path.
+      (cl-labels
+          ((by-name (a b)
+             (string< (downcase (or (alist-get 'name a) ""))
+                      (downcase (or (alist-get 'name b) ""))))
+           (render-children (parent prefix depth)
+             (dolist (cat (sort (gethash parent children) #'by-name))
+               (let ((slug (concat prefix (alist-get 'slug cat))))
+                 (discourse-hub-ui-internal-insert-category-item cat slug depth)
+                 (when-let* ((id (alist-get 'id cat)))
+                   (render-children id (concat slug "/") (1+ depth)))))))
+        (render-children nil "" 0)))
     ;; Footer with keybinding hints
     (insert "\n")
     (insert (propertize "  RET:open  n/p:navigate  o:content  s:search  g:refresh  q:quit"
@@ -353,9 +487,8 @@ Ensure the sidebar of SITE is visible and show BUFFER alongside it."
     (put-text-property start (point) 'discourse-hub-action action)
     (put-text-property start (1- (point)) 'discourse-hub-item t)))
 
-(defun discourse-hub-ui-internal-insert-category-item (cat &optional subcategory-p)
-  "Insert a single category CAT as a sidebar item with colored square.
-If SUBCATEGORY-P is non-nil, indent the item to show hierarchy."
+(defun discourse-hub-ui-internal-insert-category-item (cat slug depth)
+  "Insert CAT at DEPTH, storing its full SLUG for navigation."
   (let* ((id (alist-get 'id cat))
          (name (or (alist-get 'name cat) ""))
          (color (alist-get 'color cat))
@@ -365,7 +498,7 @@ If SUBCATEGORY-P is non-nil, indent the item to show hierarchy."
          (color-str (discourse-hub-ui-internal-hex-to-color color))
          (start (point)))
     ;; Colored square indicator
-    (insert (if subcategory-p "    " "  ")
+    (insert (make-string (* 2 (1+ depth)) ?\s)
             (propertize "■ " 'face `(:foreground ,color-str)))
     ;; Category name
     (insert (propertize name 'face (if has-activity
@@ -383,11 +516,11 @@ If SUBCATEGORY-P is non-nil, indent the item to show hierarchy."
     (insert "\n")
     ;; Store metadata on the region
     (put-text-property start (point) 'discourse-hub-category-id id)
-    (put-text-property start (point) 'discourse-hub-category-slug
-                       (alist-get 'slug cat))
+    (put-text-property start (point) 'discourse-hub-category-slug slug)
     (put-text-property start (point) 'discourse-hub-category-name name)
     (put-text-property start (point) 'discourse-hub-action 'category)
-    (put-text-property start (1- (point)) 'discourse-hub-item t)))
+    (add-text-properties start (1- (point))
+                         '(discourse-hub-item t mouse-face highlight follow-link t))))
 
 (defun discourse-hub-ui-internal-topic-read-post (topic)
   "Return the highest post number read for TOPIC.
@@ -499,6 +632,12 @@ Use the greater of the server position and this account's local marker."
         (let ((prev (previous-single-property-change (point) 'discourse-hub-item)))
           (when prev (goto-char prev)))))
     (beginning-of-line)))
+
+(defun discourse-hub-ui-activate-click (event)
+  "Open the sidebar item clicked in EVENT."
+  (interactive "e")
+  (mouse-set-point event)
+  (discourse-hub-ui-activate-item))
 
 (defun discourse-hub-ui-activate-item ()
   "Activate the sidebar item at point."
@@ -694,9 +833,9 @@ Use the greater of the server position and this account's local marker."
     (discourse-hub-ui-internal-display-in-main buf)))
 
 (defun discourse-hub-ui-show-topics (slug category-id category-name &optional page)
-  "Show PAGE of CATEGORY-NAME identified by SLUG and CATEGORY-ID."
+  "Show PAGE of CATEGORY-NAME identified by full SLUG and CATEGORY-ID."
   (discourse-hub-ui-internal-open-list category-name
-                                       (format "/c/%s/%d/l/latest.json" slug category-id)
+                                       (discourse-hub-api-category-path slug category-id)
                                        category-id page))
 
 (defun discourse-hub-ui-show-latest-topics (&optional page)
@@ -744,26 +883,43 @@ Use the greater of the server position and this account's local marker."
                     row))
                 (discourse-hub-ui-internal-sort-topics (discourse-hub-ui-internal-list-topics))))
   (tabulated-list-print t)
-  (when (and (null tabulated-list-entries)
-             (equal discourse-hub-ui-internal-list-path "/unread.json"))
+  (when (null tabulated-list-entries)
     (let ((inhibit-read-only t))
-      (insert (if discourse-hub-ui-internal-next-url
-                  "No unread topics on this page. Press N for more."
-                "No unread topics.")))))
+      (cond
+       ((equal discourse-hub-ui-internal-list-path "/unread.json")
+        (insert (if discourse-hub-ui-internal-next-url
+                    "No unread topics on this page. Press N for more."
+                  "No unread topics.")))
+       (discourse-hub-ui-internal-topics-category-id
+        (insert (format "No topics in %s." discourse-hub-ui-internal-topics-category-name)))))))
+
+(defun discourse-hub-ui-internal-list-error (reason)
+  "Show REASON in an empty topic pane without replacing existing rows."
+  (let ((text (format "Could not load %s: %s"
+                      discourse-hub-ui-internal-topics-category-name reason)))
+    (unless tabulated-list-entries
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert text "\nPress g to retry.")))
+    (message "Discourse Hub: %s" text)))
 
 (defun discourse-hub-ui-internal-fetch-page (path page)
   "Display PAGE from PATH only after a successful response."
   (discourse-hub-api-fetch
    path
    (lambda (data)
-     (let* ((list-data (or (alist-get 'topic_list data) (alist-get 'user_bookmark_list data)
-                           data))
+     (let* ((payload (and (listp data) (or (alist-get 'topic_list data)
+                                           (alist-get 'user_bookmark_list data) data)))
+            (list-data (and (listp payload) payload))
             (actions (alist-get 'user_actions list-data))
             (linked (or (alist-get 'bookmarks list-data) actions))
             (topics (if linked (delq nil (mapcar #'discourse-hub-ui-internal-linked-topic linked))
                       (alist-get 'topics list-data))))
-       (if (and (> page 0) (seq-empty-p topics))
-           (message "No more topics")
+       (cond
+        ((and discourse-hub-ui-internal-topics-category-id (not (vectorp topics)))
+         (discourse-hub-ui-internal-list-error "Invalid category response"))
+        ((and (> page 0) (seq-empty-p topics)) (message "No more topics"))
+        (t
          (when (> page discourse-hub-ui-internal-topics-page) (push path discourse-hub-ui-internal-pages))
          (when (< page discourse-hub-ui-internal-topics-page) (pop discourse-hub-ui-internal-pages))
          (setq discourse-hub-ui-internal-topics-data topics
@@ -779,8 +935,8 @@ Use the greater of the server position and this account's local marker."
                                    (discourse-hub-site-label discourse-hub-buffer-site)
                                    discourse-hub-ui-internal-topics-category-name page))
          (discourse-hub-ui-internal-render-list)
-         (when (seq-empty-p topics) (message "No topics")))))
-   'list))
+         (when (seq-empty-p topics) (message "No topics"))))))
+   'list nil #'discourse-hub-ui-internal-list-error))
 
 (defun discourse-hub-ui-refresh-topics ()
   "Refresh the current list, retaining its original endpoint."
@@ -1273,16 +1429,7 @@ Use the greater of the server position and this account's local marker."
     (insert "\n")
     ;; Post body
     (when cooked
-      (if (and discourse-hub-ui-render-html (fboundp 'libxml-parse-html-region))
-          (let ((shr-width (min (- (window-width) 4) 80))
-                (shr-use-fonts nil)
-                (base (concat (discourse-hub-site-url (discourse-hub-site-current)) "/"))
-                (dom (with-temp-buffer
-                       (insert cooked)
-                       (libxml-parse-html-region (point-min) (point-max)))))
-            ;; shr-insert-document resets shr-base for each document.
-            (shr-insert-document `(html nil (base ((href . ,base))) ,dom)))
-        (insert cooked)))
+      (discourse-hub-ui-internal-insert-html cooked discourse-hub-buffer-site))
     (insert "\n")
     ;; Separator
     (insert (propertize (make-string (min 80 (window-width)) ?─)

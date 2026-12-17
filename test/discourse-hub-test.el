@@ -68,7 +68,7 @@
      (should (equal "Example  (3 new)" (aref cells 1))))))
 
 (ert-deftest discourse-hub-cooked-code-is-literal ()
-  (skip-unless (fboundp 'libxml-parse-html-region))
+  (skip-unless (and (fboundp 'libxml-parse-html-region) (libxml-available-p)))
   (discourse-hub-test-with-site
    (discourse-hub-ui-internal-render-post
     '((id . 7) (post_number . 1)
@@ -77,6 +77,70 @@
    (goto-char (point-min))
    (search-forward "Relat")
    (should (equal "https://a.invalid/t/foo/8" (get-text-property (point) 'shr-url)))))
+
+(ert-deftest discourse-hub-plain-text-preserves-structure ()
+  (let ((discourse-hub-ui-render-html 'plain-text)
+        (site (discourse-hub-site-internal-create :url "https://a.invalid/forum")))
+    (cl-letf (((symbol-function 'discourse-hub-ui-internal-try-shr)
+               (lambda (&rest _) (ert-fail "Plain text must not invoke shr"))))
+      (with-temp-buffer
+        (discourse-hub-ui-internal-insert-html
+         (concat "<p>Hello <strong>there</strong>!<br>\nA&nbsp;&amp; B &#39;&#x41;&eacute;</p>"
+                 "<blockquote><p>Line one<br/>Line two</p></blockquote>"
+                 "<ol start='3'><li><p>First</p><p>More</p></li>"
+                 "<li>Next<ul><li>Nested</li></ul></li></ol>"
+                 "<p>See <a title='1 > 0' href=\"t/demo/7?x=1&amp;y=2\">Example</a>.</p>"
+                 "<p>Try <code>a  &lt;b&gt;</code>.</p>"
+                 "<pre><code>  &lt;tag&gt;\n\n    &amp;lt;literal&amp;gt;</code></pre>"
+                 "<script>ignored()</script><style>hidden</style>")
+         site)
+        (should (equal (buffer-string)
+                       (concat "Hello there!\nA & B 'A\u00e9\n\n"
+                               "> Line one\n> Line two\n\n"
+                               "3. First\n\nMore\n4. Next\n  - Nested\n\n"
+                               "See Example (https://a.invalid/forum/t/demo/7?x=1&y=2).\n\n"
+                               "Try `a  <b>`.\n\n  <tag>\n\n    &lt;literal&gt;")))))))
+
+(ert-deftest discourse-hub-automatic-rendering-without-libxml ()
+  (discourse-hub-test-with-site
+   (cl-letf (((symbol-function 'libxml-available-p) #'ignore))
+     (dolist (mode '(auto t))
+       (let ((discourse-hub-ui-render-html mode))
+         (erase-buffer)
+         (discourse-hub-ui-internal-render-post
+          '((id . 55) (post_number . 3) (cooked . "<p>See <a href='/t/8'>discussion</a>.</p>")))
+         (goto-char (point-min))
+         (search-forward "See discussion (https://a.invalid/t/8).")
+         (should (= 3 (get-text-property (1- (point)) 'discourse-hub-post-number)))
+         (should-not (string-match-p "<p>" (buffer-string))))))))
+
+(ert-deftest discourse-hub-renderer-failure-and-raw-mode ()
+  (let ((html "<p>A &amp; B</p>"))
+    (cl-letf (((symbol-function 'libxml-available-p) (lambda () t))
+              ((symbol-function 'libxml-parse-html-region) (lambda (&rest _) '(p nil "Text")))
+              ((symbol-function 'shr-insert-document)
+               (lambda (_) (insert "Partial output") (error "Rendering failed"))))
+      (dolist (mode '(auto raw nil))
+        (with-temp-buffer
+          (let ((discourse-hub-ui-render-html mode))
+            (insert "Before: ")
+            (discourse-hub-ui-internal-insert-html html nil)
+            (should (equal (buffer-string)
+                           (concat "Before: " (if (eq mode 'auto) "A & B" html))))))))))
+
+(ert-deftest discourse-hub-preview-without-libxml ()
+  (discourse-hub-test-with-site
+   (insert "Read [this](/t/test/3)")
+   (cl-letf (((symbol-function 'libxml-available-p) #'ignore)
+             ((symbol-function 'executable-find) (lambda (_) "cmark"))
+             ((symbol-function 'call-process-region)
+              (lambda (&rest _)
+                (erase-buffer)
+                (insert "<p>Read <a href='/t/test/3'>this</a></p>")
+                0)))
+     (discourse-hub-compose-preview)
+     (with-current-buffer "*Discourse Hub: Preview*"
+       (should (equal (buffer-string) "Read this (https://a.invalid/t/test/3)"))))))
 
 (ert-deftest discourse-hub-draft-follows-owner-and-failure-preserves-text ()
   (discourse-hub-test-with-site
@@ -163,6 +227,67 @@
                               "/topics/private-messages/alex.json?page=1"
                               "/topics/private-messages/alex.json?page=1"
                               "/topics/private-messages/alex.json")))))))
+
+(ert-deftest discourse-hub-category-click-uses-ancestor-slugs ()
+  (discourse-hub-test-with-site
+   (let (requests)
+     (cl-letf (((symbol-function 'discourse-hub-api-async)
+                (lambda (method path _data callback &rest _)
+                  (should (equal method "GET"))
+                  (cond
+                   ((equal path "/site.json")
+                    (funcall callback
+                             '((categories . [((id . 17) (name . "Discourse.el Testing")
+                                               (slug . "test-area") (parent_category_id . 4))
+                                              ((id . 4) (name . "General") (slug . "general"))
+                                              ((id . 21) (name . "Releases") (slug . "versions")
+                                               (parent_category_id . 17))]))))
+                   ((string-prefix-p "/c/" path)
+                    (push path requests)
+                    (funcall callback
+                             '((topic_list (topics . [((id . 88) (title . "Test topic"))])
+                                           (more_topics_url . "/c/general/test-area/17/l/latest?page=1")))))))))
+       (discourse-hub-ui-show-categories)
+       (goto-char (point-min))
+       (search-forward "Discourse.el")
+       (should (get-text-property (point) 'follow-link))
+       (let ((event (list 'mouse-2 (list (selected-window) (point) '(0 . 0) 0))))
+         (goto-char (point-min))
+         (funcall (key-binding [mouse-2]) event))
+       (should (equal (car requests) "/c/general/test-area/17/l/latest.json"))
+       (should (equal discourse-hub-ui-internal-topics-category-id 17))
+       (should (string-match-p "Test topic" (buffer-string)))
+       (discourse-hub-ui-topics-next-page)
+       (should (equal (car requests) "/c/general/test-area/17/l/latest.json?page=1"))
+       (discourse-hub-ui-focus-sidebar)
+       (search-forward "Releases")
+       (discourse-hub-ui-activate-item)
+       (should (equal (car requests) "/c/general/test-area/versions/21/l/latest.json"))
+       (discourse-hub-ui-focus-sidebar)
+       (goto-char (point-min))
+       (search-forward "General")
+       (discourse-hub-ui-activate-item)
+       (should (equal (car requests) "/c/general/4/l/latest.json"))))))
+
+(ert-deftest discourse-hub-category-failure-is-not-an-empty-list ()
+  (discourse-hub-test-with-site
+   (let ((result '((error . t) (status . 403))))
+     (cl-letf (((symbol-function 'discourse-hub-api-async)
+                (lambda (_method path _data callback &rest _)
+                  (should (equal path "/c/general/test-area/17/l/latest.json"))
+                  (funcall callback result))))
+       (discourse-hub-ui-show-topics "general/test-area" 17 "Testing")
+       (should (string-match-p "Could not load Testing: HTTP 403" (buffer-string)))
+       (should-not (string-match-p "No topics" (buffer-string)))
+       (setq result '((topic_list (topics . []))))
+       (discourse-hub-ui-refresh-topics)
+       (should (string-match-p "No topics in Testing" (buffer-string)))
+       (should-not (string-match-p "403" (buffer-string)))
+       (setq result '((topic_list (topics . [((id . 88) (title . "Accessible topic"))]))))
+       (discourse-hub-ui-refresh-topics)
+       (setq result '((error . t) (status . 503)))
+       (discourse-hub-ui-refresh-topics)
+       (should (string-match-p "Accessible topic" (buffer-string)))))))
 
 (ert-deftest discourse-hub-like-rejection-does-not-claim-success ()
   (discourse-hub-test-with-site

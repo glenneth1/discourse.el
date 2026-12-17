@@ -4,7 +4,7 @@
 
 ;; Author: Glenn Thompson <glennt40@gmail.com>
 ;; Maintainer: Glenn Thompson <glennt40@gmail.com>
-;; Version: 0.3.1
+;; Version: 0.3.2
 ;; Keywords: comm, forum
 ;; URL: https://github.com/glenneth1/discourse.el
 ;; Package-Requires: ((emacs "27.1"))

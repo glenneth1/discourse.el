@@ -32,7 +32,7 @@
 
 (declare-function discourse-hub-ui-show-topic "discourse-hub-ui" (topic-id &optional number site))
 (declare-function discourse-hub-ui-internal-refresh-after-post "discourse-hub-ui" (&optional topic-id))
-(declare-function discourse-hub-ui-internal-render-html "discourse-hub-ui" (html))
+(declare-function discourse-hub-ui-internal-insert-html "discourse-hub-ui" (html site))
 
 (defvar discourse-hub-compose-after-send-hook nil
   "Hook run after a post is successfully sent.
@@ -377,9 +377,10 @@ Strips the header/separator lines for new topics."
     (discourse-hub-compose-internal-finish)))
 
 (defun discourse-hub-compose-preview ()
-  "Preview Markdown with cmark and libxml, or display the source."
+  "Preview Markdown with cmark and the post renderer, or display the source."
   (interactive)
   (let ((body (discourse-hub-compose-internal-extract-body))
+        (site discourse-hub-buffer-site)
         (title (when (eq discourse-hub-compose-internal-type 'new-topic)
                  (discourse-hub-compose-internal-extract-title))))
     (with-current-buffer (get-buffer-create "*Discourse Hub: Preview*")
@@ -387,14 +388,14 @@ Strips the header/separator lines for new topics."
         (erase-buffer)
         (when title
           (insert (propertize title 'face '(:weight bold :height 1.2)) "\n\n"))
-        (if (and (executable-find "cmark") (fboundp 'libxml-parse-html-region))
-            (with-temp-buffer
-              (insert body)
-              (if (zerop (call-process-region (point-min) (point-max) "cmark" t t))
-                  (let ((html (buffer-string)))
-                    (with-current-buffer "*Discourse Hub: Preview*"
-                      (insert (discourse-hub-ui-internal-render-html html))))
-                (user-error "Markdown preview failed")))
+        (if (executable-find "cmark")
+            (discourse-hub-ui-internal-insert-html
+             (with-temp-buffer
+               (insert body)
+               (unless (zerop (call-process-region (point-min) (point-max) "cmark" t t))
+                 (user-error "Markdown preview failed"))
+               (buffer-string))
+             site)
           (insert body))
         (goto-char (point-min))
         (special-mode))
