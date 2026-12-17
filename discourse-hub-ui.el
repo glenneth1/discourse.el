@@ -188,8 +188,8 @@ Written by John Wiegley (https://github.com/jwiegley/dot-emacs)."
 (defconst discourse-hub-ui-internal-tag-regexp
   (rx "<" (or (seq "!" (= 2 "-"))
               (seq (group (? "/") alpha (* (or alnum "-" ":")))
-                   (? space (* (or (not (any "<>\"'")) (seq "\"" (* (not (any "\""))) "\"")
-                                    (seq "'" (* (not (any "'"))) "'"))))
+                   (? space (* (or (not (in "<>\"'")) (seq "\"" (* (not (in "\""))) "\"")
+                                    (seq "'" (* (not (in "'"))) "'"))))
                    (? "/") ">")))
   "Match a tag in cooked HTML, allowing quoted attributes to contain `>'.")
 
