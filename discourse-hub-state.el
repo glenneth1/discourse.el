@@ -61,11 +61,19 @@ never upload timings."
                            (when (hash-table-p data) data)))))
                 (make-hash-table :test 'equal)))))
 
-(defun discourse-hub-state-position (site id &optional server)
-  "Return SITE's reading position for ID, accounting for SERVER progress."
-  (let ((saved (and site id discourse-hub-read-tracking
-                    (gethash (cons (discourse-hub-site-label site) id) (discourse-hub-state-internal-table)))))
-    (max (or saved 0) (or server 0))))
+(cl-defun discourse-hub-state-position (site id &optional (server nil reported))
+  "Return SITE's reading position for ID, accounting for SERVER progress.
+In server mode an explicit nil means the account has not read this topic.
+Use the saved position for direct links without a report, not to suppress
+new activity in a signed-in account's lists."
+  (let ((local
+         (when (and site id discourse-hub-read-tracking)
+           (if (and reported (eq discourse-hub-read-tracking 'server)
+                    (discourse-hub-site-username site))
+               (alist-get id (discourse-hub-site-recent-reads site))
+             (gethash (cons (discourse-hub-site-label site) id)
+                      (discourse-hub-state-internal-table))))))
+    (max (or local 0) (or server 0))))
 
 (defun discourse-hub-state-unread-count (site topic)
   "Return remaining unread posts in TOPIC for SITE, or nil if unknown.
@@ -87,13 +95,20 @@ Keep the original report intact so refreshing cannot undo local progress."
 (defun discourse-hub-state-record (number)
   "Advance the current account's local marker to NUMBER."
   (when (and discourse-hub-read-tracking number discourse-hub-state-internal-topic)
-    (let* ((key (cons (discourse-hub-site-label discourse-hub-buffer-site) discourse-hub-state-internal-topic))
-           (table (discourse-hub-state-internal-table)))
+    (let* ((site discourse-hub-buffer-site)
+           (id discourse-hub-state-internal-topic)
+           (key (cons (discourse-hub-site-label site) id))
+           (table (discourse-hub-state-internal-table))
+           (server (and (eq discourse-hub-read-tracking 'server)
+                        (discourse-hub-site-username site)))
+           (previous (if server (alist-get id (discourse-hub-site-recent-reads site) 0)
+                       (gethash key table 0))))
       (when (> number (gethash key table 0))
         (puthash key number table)
-        (setq discourse-hub-state-internal-dirty t)
-        (run-hook-with-args 'discourse-hub-state-progress-hook
-                            discourse-hub-buffer-site discourse-hub-state-internal-topic)))))
+        (setq discourse-hub-state-internal-dirty t))
+      (when (> number previous)
+        (when server (setf (alist-get id (discourse-hub-site-recent-reads site)) number))
+        (run-hook-with-args 'discourse-hub-state-progress-hook site id)))))
 
 (defun discourse-hub-state-flush ()
   "Persist local progress and send measured timings at most once."
@@ -206,16 +221,32 @@ Keep the original report intact so refreshing cannot undo local progress."
   (let* ((site (discourse-hub-site-current)) (user (discourse-hub-site-username site)))
     (when user
       (dolist (kind '(tracking private))
-        (let ((private (eq kind 'private)))
+        (let* ((private (eq kind 'private))
+               (pending (unless private (copy-alist (discourse-hub-site-recent-reads site))))
+               (failed (lambda (reason)
+                         (unless private
+                           (setf (discourse-hub-site-tracking-error site) reason)
+                           (funcall callback))
+                         (message "Discourse Hub: %s tracking: %s"
+                                  (if private "message" "topic") reason))))
           (discourse-hub-api-fetch
            (format "/u/%s/%stopic-tracking-state.json" (url-hexify-string user)
                    (if private "private-message-" ""))
            (lambda (rows)
-             (when (vectorp rows)
-               (if private (setf (discourse-hub-site-pm-tracking site) rows)
-                 (setf (discourse-hub-site-tracking site) rows))
-               (funcall callback)))
-           kind site))))))
+             (cond
+              ((not (vectorp rows)) (funcall failed "Invalid tracking report"))
+              (private
+               (setf (discourse-hub-site-pm-tracking site) rows)
+               (funcall callback))
+              (t
+               ;; A fresh report supersedes local samples, except those
+               ;; recorded while this request was in flight.
+               (setf (discourse-hub-site-tracking site) rows
+                     (discourse-hub-site-tracking-error site) nil
+                     (discourse-hub-site-recent-reads site)
+                     (seq-difference (discourse-hub-site-recent-reads site) pending #'equal))
+               (funcall callback))))
+           kind site failed))))))
 
 (provide 'discourse-hub-state)
 ;;; discourse-hub-state.el ends here

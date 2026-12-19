@@ -51,6 +51,8 @@
   sidebar
   retry-at
   tracking
+  tracking-error
+  recent-reads
   pm-tracking
   notification-count
   user-id
@@ -359,9 +361,23 @@ See `discourse-hub-api-internal-request' for DATA, SITE and TIMEOUT."
 
 (defvar discourse-hub-api-internal-connect-generation 0)
 
-(defun discourse-hub-api-connect (url &optional method user-key callback)
+(defun discourse-hub-api-internal-second-factor-p (response)
+  "Recognize a Discourse second-factor challenge in a login RESPONSE."
+  (let ((data (or (alist-get 'body response) response)))
+    (and (listp data)
+         (or (member (alist-get 'reason data)
+                     '("invalid_second_factor" "invalid_second_factor_method"
+                       "second_factor_required" "invalid_security_key"))
+             (eq t (alist-get 'second_factor_required data))
+             (eq t (alist-get 'security_key_required data))
+             (and (or (alist-get 'failed data) (eq :json-false (alist-get 'ok data)))
+                  (seq-some (lambda (field) (eq t (alist-get field data)))
+                            '(totp_enabled security_key_enabled backup_enabled)))))))
+
+(defun discourse-hub-api-connect (url &optional method user-key callback on-second-factor)
   "Connect to URL using METHOD and optionally an authorized USER-KEY.
-With CALLBACK, verify asynchronously and call it with the verified site."
+With CALLBACK, verify asynchronously and call it with the verified site.
+On a session challenge, call ON-SECOND-FACTOR with the forum URL instead."
   (let* ((base (discourse-hub-api-base-url url))
          (method (or method discourse-hub-api-auth-method))
          (method (if (eq method 'auto) 'api-key method))
@@ -430,9 +446,14 @@ With CALLBACK, verify asynchronously and call it with the verified site."
                  "/session.json" `((login . ,username) (password . ,secret))
                  (lambda (login)
                    (let ((user (alist-get 'username (alist-get 'user login))))
-                     (unless (and user (discourse-hub-api-success-p login))
-                       (user-error "Login failed; try M-x discourse-hub-authorize"))
-                     (csrf (lambda () (verify user)))))))))
+                     (cond
+                      ((and user (discourse-hub-api-success-p login))
+                       (csrf (lambda () (verify user))))
+                      ((discourse-hub-api-internal-second-factor-p login)
+                       (unless on-second-factor
+                         (user-error "%s requires 2FA; use M-x discourse-hub-authorize" base))
+                       (funcall on-second-factor base))
+                      (t (user-error "Login failed; try M-x discourse-hub-authorize")))))))))
             (_ (user-error "Unknown Discourse authentication method"))))))))
 
 (defun discourse-hub-api-disconnect (&optional site)

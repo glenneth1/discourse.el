@@ -10,10 +10,11 @@ Connect to multiple forums and press ~U~ in the sidebar to read their
 unread discussions in one list. Each topic opens under the account that
 received it, even when another forum uses the same topic number.
 
-*Version 0.3.2* fixes nested category navigation and adds a readable
-plain-text fallback for posts. Public browsing is still the default.
-Authenticated posting, server read tracking and live updates still need
-testing on a dedicated forum.
+*Version 0.3.3* offers browser authorization when a forum requests 2FA.
+Server tracking now respects the forum's unread state, and topic lists
+distinguish new discussions from replies. Press ~g~ in the sidebar to
+refresh visible lists and counts together. Automatic refresh remains
+optional and now includes All unread.
 
 * Try it without an account
 
@@ -22,7 +23,7 @@ built-in ~shr~ renderer when libxml2 is available. Otherwise it displays
 readable plain text. No external program is required for public browsing.
 
 #+begin_src sh
-git clone --branch v0.3.2 https://github.com/glenneth1/discourse.el.git ~/SourceCode/discourse.el
+git clone --branch v0.3.3 https://github.com/glenneth1/discourse.el.git ~/SourceCode/discourse.el
 emacs -Q -L ~/SourceCode/discourse.el -l discourse-hub
 #+end_src
 
@@ -46,12 +47,12 @@ to install the tagged release. Later starts use your installed copy.
 (unless (package-installed-p 'discourse-hub)
   (package-vc-install
    '(discourse-hub :url "https://github.com/glenneth1/discourse.el.git")
-   "v0.3.2"))
+   "v0.3.3"))
 (setq discourse-hub-default-url "https://meta.discourse.org")
 #+end_src
 
 Run ~M-x discourse-hub~ to browse anonymously. To follow development
-instead, omit the ~"v0.3.2"~ argument on first installation. For a checkout
+instead, omit the ~"v0.3.3"~ argument on first installation. For a checkout
 on ~main~, use ~M-x package-vc-upgrade RET discourse-hub RET~ and restart
 Emacs. Changing the snippet does not replace an existing installation.
 Use either this installation or the local checkout below, not both.
@@ -124,11 +125,17 @@ URLs for additional persistent completion candidates.
 Use ~M-x discourse-hub~ to open the sidebar. Select a forum under
 *FORUMS* with ~RET~ to show that forum's Latest topics in the main pane.
 The selected forum is marked with ~>~. A number is the count of unread
-topics from that forum's tracking report adjusted for local progress,
-not the number of individual posts. A question mark means the report
+topics, not individual posts. For example, ~2 +3 new~ means two tracked
+topics have unread replies and three topics are new. A question mark means the report
 has not arrived or is unavailable. ~public~ means anonymous browsing.
 ~connect~ means the forum is saved but not connected. Opening the sidebar
 does not log you into every configured site.
+
+In Latest and category lists, ~N~ marks a new topic and a solid dot marks
+unread activity. A ~+~ marks replies since your last visit to a regular
+topic. Discourse does not include those regular topics in Unread unless
+you track or watch them. Press ~g~ in the sidebar to refresh the counts
+and visible lists together.
 
 Select *All unread* or press ~U~. The client asks each signed-in forum
 for its first unread page in parallel. It orders the loaded topics by
@@ -149,10 +156,12 @@ in the selected window for about two seconds, or press ~m~ on the post
 to save your local position. The remaining count drops as you read.
 When you reach the last post, the topic leaves both unread lists and
 the sidebar count updates. Press ~q~ to return to the list. Refreshing
-with ~g~ keeps local progress and shows new replies when available.
-Local tracking does not change unread counts on the website. To send
-reading activity to Discourse, set ~discourse-hub-read-tracking~ to
-~server~ with a write-enabled account.
+with ~g~ keeps local progress in ~local~ mode without changing the website.
+To send reading activity to Discourse, set ~discourse-hub-read-tracking~
+to ~server~ with a write-enabled account. In this mode, old local markers
+do not hide topics reported as new or unread by the forum. Progress shows
+immediately, but the next successful tracking report takes precedence if
+the website did not record it.
 
 * Authentication
 
@@ -199,7 +208,15 @@ For sites permitting local password login, explicitly select ~session~:
 machine discourse.example.com login YOUR_USERNAME password YOUR_PASSWORD
 #+end_example
 
-Use browser approval for SSO or multi-factor login. Session mode uses
+If a session login returns a two-factor authentication (2FA) challenge,
+Hub offers browser approval for that HTTPS forum. Complete 2FA in the
+browser, then paste only the encrypted response into Emacs. With ~server~
+read tracking, the prompt offers read/write access. Otherwise it offers
+read access. You can decline and run ~M-x discourse-hub-authorize~ later.
+After saving a grant, set that forum's ~:auth-method~ to ~user-api-key~
+to reuse it on the next connection.
+
+Use browser approval directly for SSO. Session mode uses
 Emacs' shared URL cookie store. ~M-x discourse-hub-disconnect~ disables the
 package connection, not the website login or a server-side API grant.
 Only one connection per forum base URL is active at a time. Switching to
@@ -263,7 +280,11 @@ a draft removes its saved copy. A timeout does not imply the server rejected
 the post: check the topic before resending.
 
 Reopen the sidebar after changing refresh settings. Periodic refresh updates
-visible lists and account counts (minimum 30 seconds). Optional MessageBus
+visible topic lists and account counts (minimum 30 seconds). In All unread,
+each forum refreshes independently. After loading extra pages with ~N~,
+that forum's list pauses automatic updates until you press ~g~, so you
+keep the pages you loaded. Failed refreshes leave cached rows visible
+with a warning. Optional MessageBus
 polling checks every 15 seconds and flags changed open topics with
 ~[updated: g]~ instead of moving point. If MessageBus is unavailable, the
 client falls back to periodic refresh. Background requests pause when the

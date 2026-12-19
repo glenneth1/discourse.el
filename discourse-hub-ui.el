@@ -409,9 +409,12 @@ Ensure the sidebar of SITE is visible and show BUFFER alongside it."
     (let* ((site (gethash url discourse-hub-internal-sites))
            (count (cond ((not site) "connect")
                         ((not (discourse-hub-site-username site)) "public")
+                        ((discourse-hub-site-tracking-error site) "?")
                         ((discourse-hub-site-tracking site)
-                         (number-to-string
-                          (plist-get (discourse-hub-state-counts site) :unread)))
+                         (let* ((counts (discourse-hub-state-counts site))
+                                (new (plist-get counts :new)))
+                           (concat (number-to-string (plist-get counts :unread))
+                                   (when (> new 0) (format " +%d new" new)))))
                         (t "?")))
            (name (replace-regexp-in-string "\\`https?://" "" url))
            (width (max 8 (- discourse-hub-ui-sidebar-width (length count) 9))))
@@ -437,8 +440,15 @@ Ensure the sidebar of SITE is visible and show BUFFER alongside it."
     (discourse-hub-ui-internal-insert-nav-item "     " "Top" 'top)
     (discourse-hub-ui-internal-insert-nav-item "  #  " "Tag..." 'tag)
     (when (discourse-hub-site-username discourse-hub-buffer-site)
-      (discourse-hub-ui-internal-insert-nav-item "     " "New" 'new (when (> new-count 0) (number-to-string new-count)))
-      (discourse-hub-ui-internal-insert-nav-item "     " "Unread" 'unread (when (> unread 0) (number-to-string unread)))
+      (let* ((failure (discourse-hub-site-tracking-error discourse-hub-buffer-site))
+             (known (and (not failure) (discourse-hub-site-tracking discourse-hub-buffer-site))))
+        (discourse-hub-ui-internal-insert-nav-item
+         "     " "New" 'new (if known (number-to-string new-count) "?"))
+        (discourse-hub-ui-internal-insert-nav-item
+         "     " "Unread" 'unread (if known (number-to-string unread) "?"))
+        (when failure
+          (insert (propertize "     Tracking failed (g: retry)\n" 'face 'warning
+                              'help-echo failure))))
       (discourse-hub-ui-internal-insert-nav-item "  ✎  " "My Topics" 'mine)
       (discourse-hub-ui-internal-insert-nav-item "     " "My Replies" 'replies)
       (discourse-hub-ui-internal-insert-nav-item "  ✉  " "Messages" 'messages (when (> msg-count 0) (number-to-string msg-count)))
@@ -523,18 +533,26 @@ Ensure the sidebar of SITE is visible and show BUFFER alongside it."
                          '(discourse-hub-item t mouse-face highlight follow-link t))))
 
 (defun discourse-hub-ui-internal-topic-read-post (topic)
-  "Return the highest post number read for TOPIC.
-Use the greater of the server position and this account's local marker."
+  "Return the reading position for TOPIC under the current tracking policy."
   (let* ((id (alist-get 'id topic))
          (server-read (alist-get 'last_read_post_number topic))
          (site (or discourse-hub-buffer-site discourse-hub-internal-current-site)))
     (discourse-hub-state-position site id server-read)))
 
 (defun discourse-hub-ui-internal-topic-unread-count (topic)
-  "Return the unread count to display for TOPIC in this forum."
-  (or (discourse-hub-state-unread-count
-       (or discourse-hub-buffer-site discourse-hub-internal-current-site) topic)
-      0))
+  "Return the post activity count to display for TOPIC in this forum.
+Discourse reports zero unread posts for regular (untracked) topics.
+Show later replies in the topic list without adding them to Unread."
+  (let* ((site (or discourse-hub-buffer-site discourse-hub-internal-current-site))
+         (count (or (discourse-hub-state-unread-count site topic) 0))
+         (last (alist-get 'last_read_post_number topic))
+         (highest (alist-get 'highest_post_number topic)))
+    (cond
+     ((> count 0) count)
+     ((and (eq 1 (alist-get 'notification_level topic)) last (> last 0) highest)
+      (max 0 (- highest (discourse-hub-ui-internal-topic-read-post topic))))
+     ((eq t (alist-get 'has_new_replies topic)) 1)
+     (t 0))))
 
 (defun discourse-hub-ui-internal-rerender-sidebar ()
   "Render cached categories with fresh tracking data, preserving point."
@@ -599,7 +617,8 @@ Use the greater of the server position and this account's local marker."
       (discourse-hub-ui-show-latest-topics))))
 
 (defun discourse-hub-ui-refresh-categories ()
-  "Fetch categories and account tracking independently."
+  "Fetch categories and account tracking independently.
+When invoked from the sidebar, also reload visible topic lists."
   (interactive)
   (discourse-hub-api-fetch
    "/site.json"
@@ -607,7 +626,17 @@ Use the greater of the server position and this account's local marker."
      (setq discourse-hub-ui-internal-categories-data (append (alist-get 'categories data) nil))
      (discourse-hub-ui-internal-rerender-sidebar))
    'categories)
-  (discourse-hub-state-refresh #'discourse-hub-ui-internal-refresh-sidebars))
+  (discourse-hub-state-refresh #'discourse-hub-ui-internal-refresh-sidebars)
+  (when (called-interactively-p 'any)
+    (let ((site discourse-hub-buffer-site))
+      (dolist (buffer (delete-dups (mapcar #'window-buffer (window-list))))
+        (with-current-buffer buffer
+          (cond
+           ((and (derived-mode-p 'discourse-hub-ui-topics-mode)
+                 (eq discourse-hub-buffer-site site))
+            (discourse-hub-ui-refresh-topics))
+           ((derived-mode-p 'discourse-hub-ui-unread-mode)
+            (discourse-hub-ui-refresh-unread))))))))
 
 (defun discourse-hub-ui-sidebar-next-item ()
   "Move to the next actionable item in the sidebar."
@@ -678,6 +707,8 @@ Use the greater of the server position and this account's local marker."
 
 (defvar-local discourse-hub-ui-internal-topics-data nil
   "Cached topic data for the current buffer.")
+
+(defvar-local discourse-hub-ui-internal-list-path nil)
 
 (defvar-local discourse-hub-ui-internal-topics-category-id nil
   "Current category ID.")
@@ -762,15 +793,17 @@ Use the greater of the server position and this account's local marker."
                           (alist-get 'created_at topic) ""))
          ;; Server reports new/unseen; read marker reflects website read state
          (unread-count (discourse-hub-ui-internal-topic-unread-count topic))
-         (is-new (and (> unread-count 0) (eq (alist-get 'unseen topic) t)
+         (is-new (and (or (eq (alist-get 'unseen topic) t)
+                          (equal discourse-hub-ui-internal-list-path "/new.json"))
                       (zerop (discourse-hub-ui-internal-topic-read-post topic))))
-         (is-unread (> unread-count 0))
+         (is-unread (or is-new (> unread-count 0)))
          (title-display (cond
                          (is-new
                           (format "%s  [NEW]" title))
-                         ((and is-unread (> unread-count 0))
+                         ((and is-unread (eq t (alist-get 'has_new_replies topic)))
+                          (format "%s  [UPDATED]" title))
+                         (is-unread
                           (format "%s  (%d new)" title unread-count))
-                         (is-unread title)
                          (t title)))
          (title-face (cond (is-unread 'discourse-hub-ui-unread-face)
                            (t 'discourse-hub-ui-read-face)))
@@ -788,8 +821,11 @@ Use the greater of the server position and this account's local marker."
               "")))
     (list id
           (vector
-           (cond (pinned (propertize "*" 'face 'discourse-hub-ui-pinned-face))
+           (cond (is-new (propertize "N" 'face 'discourse-hub-ui-unread-face))
+                 ((and is-unread (eq 1 (alist-get 'notification_level topic)))
+                  (propertize "+" 'face 'discourse-hub-ui-unread-face))
                  (is-unread (propertize "●" 'face 'discourse-hub-ui-unread-face))
+                 (pinned (propertize "*" 'face 'discourse-hub-ui-pinned-face))
                  (t " "))
            (propertize title-display 'face title-face)
            (propertize author-name 'face (if is-unread
@@ -815,7 +851,6 @@ Use the greater of the server position and this account's local marker."
 
 (defvar-local discourse-hub-ui-internal-pages nil)
 (defvar-local discourse-hub-ui-internal-next-url nil)
-(defvar-local discourse-hub-ui-internal-list-path nil)
 
 (defun discourse-hub-ui-internal-open-list (label path &optional category-id page)
   "Open LABEL at PATH for CATEGORY-ID, starting on PAGE."
@@ -894,10 +929,11 @@ Use the greater of the server position and this account's local marker."
         (insert (format "No topics in %s." discourse-hub-ui-internal-topics-category-name)))))))
 
 (defun discourse-hub-ui-internal-list-error (reason)
-  "Show REASON in an empty topic pane without replacing existing rows."
+  "Show REASON in an empty topic pane or flag existing rows as stale."
   (let ((text (format "Could not load %s: %s"
                       discourse-hub-ui-internal-topics-category-name reason)))
-    (unless tabulated-list-entries
+    (if tabulated-list-entries
+        (setq mode-line-process " [refresh failed: g to retry]")
       (let ((inhibit-read-only t))
         (erase-buffer)
         (insert text "\nPress g to retry.")))
@@ -922,7 +958,8 @@ Use the greater of the server position and this account's local marker."
         (t
          (when (> page discourse-hub-ui-internal-topics-page) (push path discourse-hub-ui-internal-pages))
          (when (< page discourse-hub-ui-internal-topics-page) (pop discourse-hub-ui-internal-pages))
-         (setq discourse-hub-ui-internal-topics-data topics
+         (setq mode-line-process nil
+               discourse-hub-ui-internal-topics-data topics
                discourse-hub-ui-internal-topics-users (alist-get 'users data)
                discourse-hub-ui-internal-topics-page page
                discourse-hub-ui-internal-next-url
@@ -1001,7 +1038,7 @@ Use the greater of the server position and this account's local marker."
 
 (cl-defstruct (discourse-hub-feed (:constructor discourse-hub-feed-create))
   "One account's pages in the combined unread view."
-  site (topics (make-hash-table :test 'eql)) (next "/unread.json") status)
+  site (topics (make-hash-table :test 'eql)) (next "/unread.json") status paged)
 
 (defvar-local discourse-hub-ui-internal-feeds nil)
 
@@ -1031,7 +1068,8 @@ Use the greater of the server position and this account's local marker."
                                 'help-echo (discourse-hub-site-label site)))
              (status (discourse-hub-feed-status feed)))
         (when status
-          (push (list url (vector forum "" "" status)) notices))
+          (push (list url (vector forum "" "" (if (eq status 'loading) "Loading..." status)))
+                notices))
         (when (and (not status) (discourse-hub-feed-next feed)) (setq more t))
         (maphash
          (lambda (id topic)
@@ -1079,12 +1117,16 @@ Use the greater of the server position and this account's local marker."
 
 (add-hook 'discourse-hub-state-progress-hook #'discourse-hub-ui-internal-progress)
 
-(defun discourse-hub-ui-internal-fetch-unread (feed)
-  "Fetch the next unread page of FEED independently of other forums."
+(defun discourse-hub-ui-internal-fetch-unread (feed &optional refresh)
+  "Fetch the next unread page of FEED, or update its first page on REFRESH.
+Leave manually expanded feeds alone until the user explicitly reloads."
   (let ((site (discourse-hub-feed-site feed))
-        (path (discourse-hub-feed-next feed)))
-    (when (and path (not (discourse-hub-feed-status feed)))
-      (setf (discourse-hub-feed-status feed) "Loading...")
+        (path (if refresh "/unread.json" (discourse-hub-feed-next feed))))
+    (when (and path
+               (not (eq (discourse-hub-feed-status feed) 'loading))
+               (not (if refresh (discourse-hub-feed-paged feed)
+                      (discourse-hub-feed-status feed))))
+      (setf (discourse-hub-feed-status feed) 'loading)
       (condition-case err
           (discourse-hub-api-async
            "GET" path nil
@@ -1096,6 +1138,9 @@ Use the greater of the server position and this account's local marker."
                  (if (and (discourse-hub-api-success-p result) (vectorp topics))
                      (let ((next (discourse-hub-ui-internal-page-path
                                   (alist-get 'more_topics_url data) site)))
+                       (when refresh (clrhash (discourse-hub-feed-topics feed)))
+                       (unless (equal path "/unread.json")
+                         (setf (discourse-hub-feed-paged feed) t))
                        (seq-doseq (topic topics)
                          (when-let* ((id (alist-get 'id topic)))
                            (puthash id topic (discourse-hub-feed-topics feed))))
@@ -1108,7 +1153,9 @@ Use the greater of the server position and this account's local marker."
                            "Invalid unread response")))
                  (discourse-hub-ui-internal-render-unread))))
            nil site)
-        (user-error (setf (discourse-hub-feed-status feed) (error-message-string err)))))))
+        (user-error
+         (setf (discourse-hub-feed-status feed) (error-message-string err))
+         (when refresh (discourse-hub-ui-internal-render-unread)))))))
 
 (defun discourse-hub-ui-more-unread ()
   "Append one page from each forum with more unread topics."

@@ -50,11 +50,14 @@ Requires a forum and authorization that allow MessageBus."
   (setf (alist-get 'bus discourse-hub-api-internal-pending) nil))
 
 (defun discourse-hub-live-internal-visible ()
-  "Collect visible views owned by the sidebar connection."
+  "Collect visible views that include the sidebar connection."
   (let ((site discourse-hub-buffer-site))
     (seq-filter (lambda (buf)
-                  (and (eq site (buffer-local-value 'discourse-hub-buffer-site buf))
-                       (get-buffer-window buf t)))
+                  (and (get-buffer-window buf t)
+                       (with-current-buffer buf
+                         (or (eq site discourse-hub-buffer-site)
+                             (cl-find site discourse-hub-ui-internal-feeds
+                                      :key #'discourse-hub-feed-site :test #'eq)))))
                 (buffer-list))))
 
 (defun discourse-hub-live-internal-refresh ()
@@ -67,15 +70,25 @@ Requires a forum and authorization that allow MessageBus."
        "/session/current.json"
        (lambda (data)
          (let ((user (alist-get 'current_user data)))
-           (when (equal (alist-get 'username user) (discourse-hub-site-username site))
+           (if (not (equal (alist-get 'username user) (discourse-hub-site-username site)))
+               (setq mode-line-process " [account changed: reconnect]")
+             (setq mode-line-process nil)
              (setf (discourse-hub-site-notification-count site) (alist-get 'unread_notifications user))
              (discourse-hub-ui-internal-rerender-sidebar))))
-       'current))
+       'current site
+       (lambda (reason)
+         (setq mode-line-process " [account refresh failed]")
+         (message "Discourse Hub: %s: %s" (discourse-hub-site-url site) reason))))
     (dolist (buf (discourse-hub-live-internal-visible))
       (with-current-buffer buf
-        (when (and (derived-mode-p 'discourse-hub-ui-topics-mode)
-                   (not (alist-get 'list discourse-hub-api-internal-pending)))
-          (discourse-hub-ui-refresh-topics))))))
+        (cond
+         ((and (derived-mode-p 'discourse-hub-ui-topics-mode)
+               (not (alist-get 'list discourse-hub-api-internal-pending)))
+          (discourse-hub-ui-refresh-topics))
+         ((derived-mode-p 'discourse-hub-ui-unread-mode)
+          (when-let* ((feed (cl-find site discourse-hub-ui-internal-feeds
+                                     :key #'discourse-hub-feed-site :test #'eq)))
+            (discourse-hub-ui-internal-fetch-unread feed t))))))))
 
 (defun discourse-hub-live-internal-channels ()
   "Return the channels and cursors relevant to this sidebar."
@@ -136,8 +149,10 @@ Requires a forum and authorization that allow MessageBus."
            "POST" (format "/message-bus/%s/poll?dlp=t" discourse-hub-live-internal-client)
            (discourse-hub-api-internal-url-encode-params (discourse-hub-live-internal-channels))
            #'discourse-hub-live-internal-events 'bus discourse-hub-buffer-site "application/x-www-form-urlencoded"))
-        (when (>= (- (float-time) discourse-hub-live-internal-last-refresh)
-                  (max 30 (or discourse-hub-auto-refresh-interval 120)))
+        ;; Only MessageBus uses a faster timer than the refresh interval.
+        (when (or (not discourse-hub-live-updates)
+                  (>= (- (float-time) discourse-hub-live-internal-last-refresh)
+                      (max 30 (or discourse-hub-auto-refresh-interval 120))))
           (discourse-hub-live-internal-refresh))))))
 
 (defun discourse-hub-live-internal-start ()

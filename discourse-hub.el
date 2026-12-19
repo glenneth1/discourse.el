@@ -4,7 +4,7 @@
 
 ;; Author: Glenn Thompson <glennt40@gmail.com>
 ;; Maintainer: Glenn Thompson <glennt40@gmail.com>
-;; Version: 0.3.2
+;; Version: 0.3.3
 ;; Keywords: comm, forum
 ;; URL: https://github.com/glenneth1/discourse.el
 ;; Package-Requires: ((emacs "27.1"))
@@ -122,8 +122,9 @@ Example:
         discourse-hub-api-auth-method)))
 
 ;;;###autoload
-(defun discourse-hub-authorize (url write)
-  "Authorize Emacs on URL via the browser.  With prefix WRITE, request writing."
+(defun discourse-hub-authorize (url write &optional callback)
+  "Authorize Emacs on URL via the browser.  With prefix WRITE, request writing.
+If provided, call CALLBACK with the verified site instead of opening Latest."
   (interactive (list (read-string "Forum URL: " "https://") current-prefix-arg))
   (let* ((base (discourse-hub-api-base-url url))
          (key (discourse-hub-auth-internal-pair base write))
@@ -132,8 +133,31 @@ Example:
      base 'user-api-key key
      (lambda (site)
        (cl-pushnew base discourse-hub-saved-sites :test #'equal)
-       (discourse-hub-ui-show-forum site)
+       (funcall (or callback #'discourse-hub-ui-show-forum) site)
        (when save (discourse-hub-auth-save site))))))
+
+(defun discourse-hub-internal-offer-authorization (base callback generation caller)
+  "Offer browser approval for BASE if GENERATION and CALLER are still active.
+Resume CALLBACK only after the browser grant is verified."
+  (when (and (= generation discourse-hub-api-internal-connect-generation)
+             (buffer-live-p caller))
+    (let ((write (eq discourse-hub-read-tracking 'server))
+          (inhibit-quit nil))
+      (if (and (not (active-minibuffer-window))
+               (string-prefix-p "https://" base)
+               (y-or-n-p (format "%s requires 2FA. Authorize %s in your browser? "
+                                 base (if write "read/write access" "read access"))))
+          (discourse-hub-authorize base write callback)
+        (message "Discourse Hub: %s requires 2FA; use M-x discourse-hub-authorize" base)))))
+
+(defun discourse-hub-internal-connect (url callback)
+  "Connect to URL and resume CALLBACK after any browser approval."
+  (discourse-hub-api-connect
+   url (discourse-hub-internal-site-auth-method url) nil callback
+   (lambda (base)
+     ;; Finish the URL callback before reading from the minibuffer.
+     (run-at-time 0 nil #'discourse-hub-internal-offer-authorization
+                  base callback discourse-hub-api-internal-connect-generation (current-buffer)))))
 
 ;;;###autoload
 (defun discourse-hub-connect (url)
@@ -146,8 +170,8 @@ With a prefix argument, prompt instead of using `discourse-hub-default-url'."
                                       (mapcar #'car discourse-hub-site-configs))
                               nil nil "https://"))))
   (setq url (discourse-hub-api-base-url url))
-  (discourse-hub-api-connect
-   url (discourse-hub-internal-site-auth-method url) nil
+  (discourse-hub-internal-connect
+   url
    (lambda (site)
      (cl-pushnew url discourse-hub-saved-sites :test #'equal)
      (discourse-hub-ui-show-forum site))))
@@ -231,7 +255,7 @@ Parses the URL to extract the topic ID and displays it."
                  (with-current-buffer (discourse-hub-site-sidebar site)
                    (discourse-hub-ui-show-topic id number)))))
     (if existing (funcall open existing)
-      (discourse-hub-api-connect base (discourse-hub-internal-site-auth-method base) nil open))))
+      (discourse-hub-internal-connect base open))))
 
 (provide 'discourse-hub)
 
